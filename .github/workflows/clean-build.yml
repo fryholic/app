@@ -7,17 +7,31 @@ on:
 
 jobs:
   build-and-test:
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
     env:
       DEVELOPER_DIR: /Applications/Xcode_16.3.app/Contents/Developer
+      VJDECK_BUILD_ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v4
       - name: Verify CI toolchain
         run: |
-          test "$(uname -m)" = arm64 || { echo '::error::Apple Silicon runner required'; exit 1; }
+          test "$(uname -m)" = "$VJDECK_BUILD_ARCH" || { echo "::error::Expected a native $VJDECK_BUILD_ARCH runner"; exit 1; }
           test "$(xcodebuild -version | head -n 1)" = 'Xcode 16.3' || { echo '::error::Xcode 16.3 required'; exit 1; }
       - name: Install XcodeGen
         run: brew install xcodegen
+      - name: Build Intel FFmpeg
+        if: matrix.arch == 'x86_64'
+        run: |
+          brew install meson ninja nasm pkgconf
+          ./scripts/build-ffmpeg.sh --arch x86_64
       - name: Bootstrap dependencies
         run: |
           ./scripts/bootstrap.sh
@@ -31,15 +45,15 @@ jobs:
       - name: Debug tests
         run: |
           xcodebuild -project VJDeck.xcodeproj -scheme VJDeck -configuration Debug \
-            -destination 'platform=macOS,arch=arm64' -derivedDataPath "$RUNNER_TEMP/VJDeck-DerivedData" \
+            -destination "platform=macOS,arch=$VJDECK_BUILD_ARCH" -derivedDataPath "$RUNNER_TEMP/VJDeck-DerivedData" \
             -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO test
       - name: Release tests
         run: |
           xcodebuild -project VJDeck.xcodeproj -scheme VJDeck -configuration Release \
-            -destination 'platform=macOS,arch=arm64' -derivedDataPath "$RUNNER_TEMP/VJDeck-DerivedData" \
+            -destination "platform=macOS,arch=$VJDECK_BUILD_ARCH" -derivedDataPath "$RUNNER_TEMP/VJDeck-DerivedData" \
             -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO test
       - name: Release app build
         run: |
           xcodebuild -project VJDeck.xcodeproj -scheme VJDeck -configuration Release \
-            -destination 'platform=macOS,arch=arm64' -derivedDataPath "$RUNNER_TEMP/VJDeck-DerivedData" \
+            -destination "platform=macOS,arch=$VJDECK_BUILD_ARCH" -derivedDataPath "$RUNNER_TEMP/VJDeck-DerivedData" \
             CODE_SIGNING_ALLOWED=NO build

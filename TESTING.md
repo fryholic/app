@@ -1,7 +1,7 @@
 # Testing
 
-Start in a clean checkout on Apple Silicon with the requirements in
-[README.md](README.md#빌드). Run:
+Start in a clean checkout with the requirements in [README.md](README.md#빌드).
+On Intel, build the bundled FFmpeg for x86_64 as described there, then run:
 
 ```bash
 ./scripts/bootstrap.sh
@@ -10,13 +10,13 @@ Tests/Scripts/build-ffmpeg-source-tests.sh
 python3 Tests/Scripts/release-tests.py
 xcodegen generate
 xcodebuild -project VJDeck.xcodeproj -scheme VJDeck -configuration Debug \
-  -destination 'platform=macOS,arch=arm64' -derivedDataPath "$PWD/.build/DerivedData" \
+  -destination "platform=macOS,arch=$(uname -m)" -derivedDataPath "$PWD/.build/DerivedData" \
   -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO test
 xcodebuild -project VJDeck.xcodeproj -scheme VJDeck -configuration Release \
-  -destination 'platform=macOS,arch=arm64' -derivedDataPath "$PWD/.build/DerivedData" \
+  -destination "platform=macOS,arch=$(uname -m)" -derivedDataPath "$PWD/.build/DerivedData" \
   -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO test
 xcodebuild -project VJDeck.xcodeproj -scheme VJDeck -configuration Release \
-  -destination 'platform=macOS,arch=arm64' -derivedDataPath "$PWD/.build/DerivedData" \
+  -destination "platform=macOS,arch=$(uname -m)" -derivedDataPath "$PWD/.build/DerivedData" \
   CODE_SIGNING_ALLOWED=NO build
 ```
 
