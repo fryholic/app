@@ -1,12 +1,12 @@
 # Contributing to VJDeck
 
-Use an Apple Silicon Mac with macOS 15.4 or later, Xcode 16.3 or later, and
-XcodeGen 2.40 or later. Follow the bootstrap, generation, Debug and Release test,
+Use a Mac with macOS 15.4 or later, Xcode 16.3 or later, and XcodeGen 2.40 or
+later. Prepare the Intel FFmpeg binaries first on Intel Macs as described in the
+[build instructions](README.md#빌드). Follow the bootstrap, generation, Debug and Release test,
 and Release app build commands in [TESTING.md](TESTING.md). The first bootstrap
 downloads pinned yt-dlp and Deno binaries and their licenses; the downloaded
 files stay in ignored `.web-tools/`. The FFmpeg and Syphon binaries are already
-tracked in `Frameworks/`. A normal build does not run `scripts/build-ffmpeg.sh`
-or require `.ffmpeg-build/`.
+tracked in `Frameworks/`. Keep local Intel FFmpeg replacements out of commits.
 
 Before proposing a change, run the checks in [TESTING.md](TESTING.md). If you
 edit `project.yml`, run `xcodegen generate` and include the generated

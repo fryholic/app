@@ -14,11 +14,24 @@ if FFMPEG_BUILD_DIR="$SPACED_BUILD_DIR" "$BUILDER" --prepare-sources > "$TEST_DI
     exit 1
 fi
 grep -q 'FFMPEG_BUILD_DIR must contain no whitespace' "$TEST_DIR/spaced-build.log"
+
+if FFMPEG_BUILD_DIR="$SPACED_BUILD_DIR" "$BUILDER" --arch x86_64 > "$TEST_DIR/intel-build.log" 2>&1; then
+    echo "ERROR: whitespace in Intel FFmpeg build path was accepted" >&2
+    exit 1
+fi
+grep -q 'FFMPEG_BUILD_DIR must contain no whitespace' "$TEST_DIR/intel-build.log"
+
+if "$BUILDER" --arch unsupported > "$TEST_DIR/unknown-arch.log" 2>&1; then
+    echo "ERROR: unsupported FFmpeg architecture was accepted" >&2
+    exit 1
+fi
+grep -q 'Usage:' "$TEST_DIR/unknown-arch.log"
 test ! -e "$SPACED_BUILD_DIR"
+test ! -e "$FFMPEG_BUILD_DIR"
 test ! -e "$FFMPEG_OUTPUT_DIR"
 
 if [ "${1:-}" = "--path-only" ]; then
-    echo "Build path rejection passed."
+    echo "Build argument and path checks passed."
     exit 0
 fi
 

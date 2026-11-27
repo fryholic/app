@@ -91,11 +91,16 @@ OSC를 사용하려면 설정의 **Mapping → OSC Input**에서 **Receive OSC**
 
 ## 빌드
 
-소스에서 빌드하려면 Apple Silicon Mac(arm64), macOS **15.4 이상**, Xcode **16.3 이상**, [XcodeGen](https://github.com/yonaskolb/XcodeGen) **2.40 이상**이 필요합니다. 최초 준비에는 웹 영상 도구 다운로드를 위한 네트워크 연결이 필요합니다.
+소스 빌드에는 macOS **15.4 이상**, Xcode **16.3 이상**, [XcodeGen](https://github.com/yonaskolb/XcodeGen) **2.40 이상**이 필요합니다. 최초 준비에는 의존성 다운로드를 위한 네트워크 연결이 필요합니다.
 
 ```bash
 git clone https://github.com/vjdeck/app.git VJDeck
 cd VJDeck
+# Intel Mac에서만 실행
+if [ "$(uname -m)" = x86_64 ]; then
+  brew install meson ninja nasm pkgconf
+  ./scripts/build-ffmpeg.sh --arch x86_64
+fi
 ./scripts/bootstrap.sh
 xcodegen generate
 open VJDeck.xcodeproj
@@ -105,11 +110,11 @@ Xcode에서 **VJDeck** 스킴을 선택하고 `⌘R`로 실행합니다. 터미�
 
 ```bash
 xcodebuild -project VJDeck.xcodeproj -scheme VJDeck -configuration Debug \
-  -destination 'platform=macOS,arch=arm64' -derivedDataPath "$PWD/.build/DerivedData" \
+  -destination "platform=macOS,arch=$(uname -m)" -derivedDataPath "$PWD/.build/DerivedData" \
   CODE_SIGNING_ALLOWED=NO build
 ```
 
-`bootstrap.sh`는 저장소에 포함된 FFmpeg·Syphon 파일과 라이선스 고지문을 확인하고, 고정 버전의 yt-dlp·Deno 및 고지문을 `.web-tools/`에 내려받아 검증합니다. 준비 상태만 다시 확인하려면 `./scripts/bootstrap.sh --verify-only`를 실행하세요. `xcodegen generate`는 bootstrap 다음에 실행해야 합니다. 일반 빌드에 Homebrew FFmpeg나 `.ffmpeg-build/`는 필요하지 않습니다.
+`bootstrap.sh`는 FFmpeg, Syphon과 라이선스 고지문을 확인하고, 고정 버전의 yt-dlp, Deno 및 고지문을 `.web-tools/`에 내려받아 검증합니다. Intel에서는 위 빌드가 체크아웃의 FFmpeg 바이너리를 Intel용으로 교체하므로, 기기별 별도 체크아웃을 사용하세요. 준비 상태만 다시 확인하려면 `./scripts/bootstrap.sh --verify-only`를 실행합니다. `xcodegen generate`는 bootstrap 다음에 실행해야 합니다.
 
 테스트와 기여 절차는 [TESTING.md](TESTING.md)와 [CONTRIBUTING.md](CONTRIBUTING.md), URL 호출 방식은 [URL_SCHEME.md](URL_SCHEME.md), FFmpeg 재빌드는 [docs/ffmpeg-rebuild.md](docs/ffmpeg-rebuild.md)를 참고하세요.
 

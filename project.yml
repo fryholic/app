@@ -20,8 +20,6 @@ settings:
       - "$(PROJECT_DIR)/Sources/ThirdParty/signalsmith"
     LIBRARY_SEARCH_PATHS:
       - "$(PROJECT_DIR)/Frameworks/FFmpeg/lib"
-    ARCHS:
-      - arm64
     ONLY_ACTIVE_ARCH: YES
     ENABLE_USER_SCRIPT_SANDBOXING: true
 

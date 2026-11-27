@@ -10,8 +10,13 @@ if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != "--verify-only" ]; }; then
     exit 64
 fi
 
-if [ "$(uname -m)" != "arm64" ]; then
-    echo "ERROR: VJDeck's checked-in FFmpeg libraries and Deno helper require Apple Silicon (arm64)." >&2
+host_arch="$(uname -m)"
+case "$host_arch" in
+    arm64|x86_64) ;;
+    *) echo "ERROR: unsupported Mac architecture: $host_arch" >&2; exit 1 ;;
+esac
+if ! command -v lipo >/dev/null 2>&1; then
+    echo "ERROR: lipo is required to verify the bundled Mac binaries." >&2
     exit 1
 fi
 
@@ -25,9 +30,16 @@ for dependency in \
     Frameworks/FFmpeg/lib/libswscale.dylib \
     Frameworks/Syphon.framework/Syphon; do
     if [ ! -f "$PROJECT_DIR/$dependency" ]; then
-        echo "ERROR: missing checked-in dependency: $dependency" >&2
-        exit 1
+        echo "ERROR: missing bundled dependency: $dependency" >&2
+    elif ! lipo "$PROJECT_DIR/$dependency" -verify_arch "$host_arch"; then
+        echo "ERROR: $dependency does not support $host_arch" >&2
+    else
+        continue
     fi
+    case "$dependency" in
+        Frameworks/FFmpeg/*) echo "Run ./scripts/build-ffmpeg.sh --arch $host_arch before bootstrapping." >&2 ;;
+    esac
+    exit 1
 done
 
 verify_notice() {

@@ -23,9 +23,21 @@ YT_DLP_LICENSE_SHA256="7e12e5df4bae12cb21581ba157ced20e1986a0508dd10d0e8a4ab9a4c
 YT_DLP_THIRD_PARTY_SHA256="472aefe951c7db35e1657c1d13fd337140511ed6f2b329205105ad441c5a02b7"
 
 DENO_VERSION="2.9.6"
-DENO_ARCHIVE_SHA256="213a2f304f04d3c9cb5220669afad138f60a5aab1fe80962abdeb8f35807a472"
-DENO_BINARY_SHA256="b3ac3bd206e48c26026cadd80c1367e96c149f9c66130952382a642b09fa8a71"
 DENO_LICENSE_SHA256="f62497fffecc0852960c8d3e6934b9db86d16396e9b604072e923892cae3a588"
+HOST_ARCH="$(uname -m)"
+case "$HOST_ARCH" in
+    arm64)
+        DENO_ARCHIVE_NAME="deno-aarch64-apple-darwin.zip"
+        DENO_ARCHIVE_SHA256="213a2f304f04d3c9cb5220669afad138f60a5aab1fe80962abdeb8f35807a472"
+        DENO_BINARY_SHA256="b3ac3bd206e48c26026cadd80c1367e96c149f9c66130952382a642b09fa8a71"
+        ;;
+    x86_64)
+        DENO_ARCHIVE_NAME="deno-x86_64-apple-darwin.zip"
+        DENO_ARCHIVE_SHA256="7d4524b82bcc557fe020a1a5b56956ed42b992ae5b28026e8ad5d17329533f5f"
+        DENO_BINARY_SHA256="ec9fbd8e8f5f6ca5ceb0ebe4a564636f2c698bf60e3187460ded400cc0147fd5"
+        ;;
+    *) echo "ERROR: unsupported Mac architecture: $HOST_ARCH" >&2; exit 1 ;;
+esac
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
@@ -37,10 +49,10 @@ CREDITS_FILE="$PROJECT_DIR/Resources/Credits.rtf"
 YT_DLP_URL="https://github.com/yt-dlp/yt-dlp/releases/download/${YT_DLP_VERSION}/yt-dlp_macos"
 YT_DLP_LICENSE_URL="https://raw.githubusercontent.com/yt-dlp/yt-dlp/${YT_DLP_VERSION}/LICENSE"
 YT_DLP_THIRD_PARTY_URL="https://raw.githubusercontent.com/yt-dlp/yt-dlp/${YT_DLP_VERSION}/THIRD_PARTY_LICENSES.txt"
-DENO_ARCHIVE_URL="https://github.com/denoland/deno/releases/download/v${DENO_VERSION}/deno-aarch64-apple-darwin.zip"
+DENO_ARCHIVE_URL="https://github.com/denoland/deno/releases/download/v${DENO_VERSION}/$DENO_ARCHIVE_NAME"
 DENO_LICENSE_URL="https://raw.githubusercontent.com/denoland/deno/v${DENO_VERSION}/LICENSE.md"
 
-for command_name in awk curl ditto file grep shasum; do
+for command_name in awk curl ditto grep lipo shasum; do
     if ! command -v "$command_name" >/dev/null 2>&1; then
         echo "ERROR: required command not found: $command_name" >&2
         exit 1
@@ -76,12 +88,12 @@ validate_executables() {
         echo "ERROR: yt-dlp and Deno must be executable" >&2
         exit 1
     fi
-    if ! file "$BIN_DIR/yt-dlp" | grep -q "Mach-O universal binary"; then
+    if ! lipo "$BIN_DIR/yt-dlp" -verify_arch arm64 || ! lipo "$BIN_DIR/yt-dlp" -verify_arch x86_64; then
         echo "ERROR: yt-dlp is not the expected universal macOS executable" >&2
         exit 1
     fi
-    if ! file "$BIN_DIR/deno" | grep -q "arm64"; then
-        echo "ERROR: Deno is not an Apple Silicon executable" >&2
+    if ! lipo "$BIN_DIR/deno" -verify_arch "$HOST_ARCH"; then
+        echo "ERROR: Deno does not support $HOST_ARCH" >&2
         exit 1
     fi
 }
@@ -152,10 +164,10 @@ fetch_verified "$YT_DLP_URL" "$BIN_DIR/yt-dlp" "$YT_DLP_SHA256"
 fetch_verified "$YT_DLP_LICENSE_URL" "$LICENSE_DIR/yt-dlp-Unlicense.txt" "$YT_DLP_LICENSE_SHA256"
 fetch_verified "$YT_DLP_THIRD_PARTY_URL" "$LICENSE_DIR/yt-dlp-Third-Party.txt" "$YT_DLP_THIRD_PARTY_SHA256"
 
-DENO_ARCHIVE="$FETCH_DIR/deno-aarch64-apple-darwin.zip"
+DENO_ARCHIVE="$FETCH_DIR/$DENO_ARCHIVE_NAME"
 if [ ! -f "$BIN_DIR/deno" ] \
     || [ "$(shasum -a 256 "$BIN_DIR/deno" | awk '{print $1}')" != "$DENO_BINARY_SHA256" ]; then
-    echo ">>> Downloading deno-aarch64-apple-darwin.zip"
+    echo ">>> Downloading $DENO_ARCHIVE_NAME"
     curl --fail --location --retry 3 --output "$DENO_ARCHIVE" "$DENO_ARCHIVE_URL"
     verify_sha256 "$DENO_ARCHIVE" "$DENO_ARCHIVE_SHA256"
     ditto -x -k "$DENO_ARCHIVE" "$FETCH_DIR/deno-extracted"

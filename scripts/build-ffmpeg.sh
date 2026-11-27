@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-# Build FFmpeg shared libraries (dylibs) for macOS arm64
+# Build FFmpeg shared libraries (dylibs) for macOS arm64 or x86_64
 # Output: Frameworks/FFmpeg/{lib,include,bin}
 # Install names use @rpath for embedding in VJDeck.app/Contents/Frameworks/
 # Dynamic linking satisfies LGPL-2.1 §6(b) (users can replace dylibs).
@@ -15,8 +15,14 @@ PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 BUILD_DIR="${FFMPEG_BUILD_DIR:-$PROJECT_DIR/.ffmpeg-build}"
 OUTPUT_DIR="${FFMPEG_OUTPUT_DIR:-$PROJECT_DIR/Frameworks}"
 
-if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != "--prepare-sources" ]; }; then
-    echo "Usage: $0 [--prepare-sources]" >&2
+TARGET_ARCH=arm64
+PREPARE_SOURCES=false
+if [[ $# -eq 1 && $1 == --prepare-sources ]]; then
+    PREPARE_SOURCES=true
+elif [[ $# -eq 2 && $1 == --arch && ( $2 == arm64 || $2 == x86_64 ) ]]; then
+    TARGET_ARCH=$2
+elif [[ $# -ne 0 ]]; then
+    echo "Usage: $0 [--prepare-sources | --arch arm64|x86_64]" >&2
     exit 2
 fi
 
@@ -33,6 +39,11 @@ case "$BUILD_DIR" in
         exit 2
         ;;
 esac
+
+if ! "$PREPARE_SOURCES" && [[ "$(uname -s)" != Darwin || "$(uname -m)" != "$TARGET_ARCH" ]]; then
+    echo "ERROR: Building for $TARGET_ARCH requires a macOS $TARGET_ARCH build environment" >&2
+    exit 2
+fi
 
 echo "=== FFmpeg Shared Library Builder ==="
 echo "Version: $FFMPEG_VERSION"
@@ -96,12 +107,12 @@ mkdir -p "$BUILD_DIR"
 prepare_source ffmpeg "$FFMPEG_VERSION" "$FFMPEG_URL" "$FFMPEG_SHA256"
 prepare_source dav1d "$DAV1D_VERSION" "$DAV1D_URL" "$DAV1D_SHA256"
 
-if [ "$#" -eq 1 ]; then
+if "$PREPARE_SOURCES"; then
     echo ">>> Source preparation complete"
     exit 0
 fi
 
-for cmd in nasm pkg-config make meson ninja clang sysctl install_name_tool otool; do
+for cmd in nasm pkg-config make meson ninja clang sysctl install_name_tool otool lipo; do
     if ! command -v "$cmd" &>/dev/null; then
         echo "ERROR: $cmd not found (see docs/ffmpeg-rebuild.md)" >&2
         exit 1
@@ -109,10 +120,14 @@ for cmd in nasm pkg-config make meson ninja clang sysctl install_name_tool otool
 done
 
 build_dav1d() {
-    local ARCH=$1
+    local ARCH=$1 CPU_FAMILY=$1
     local PREFIX="$BUILD_DIR/dav1d-install-$ARCH"
     local BUILD="$BUILD_DIR/dav1d-build-$ARCH"
     local CROSS_FILE="$BUILD_DIR/dav1d-$ARCH.ini"
+
+    if [[ "$ARCH" == arm64 ]]; then
+        CPU_FAMILY=aarch64
+    fi
 
     echo ">>> Building static dav1d for $ARCH..."
     rm -rf "$BUILD" "$PREFIX"
@@ -129,7 +144,7 @@ default_library = 'static'
 
 [host_machine]
 system = 'darwin'
-cpu_family = 'aarch64'
+cpu_family = '$CPU_FAMILY'
 cpu = '$ARCH'
 endian = 'little'
 CROSS_FILE
@@ -303,9 +318,6 @@ build_arch() {
     mkdir -p "$BUILD"
     cd "$BUILD"
 
-    local EXTRA_CFLAGS=""
-    local EXTRA_LDFLAGS=""
-
     local DAV1D_PREFIX="$BUILD_DIR/dav1d-install-$ARCH"
     local PKG_CONFIG_LIBDIR="$DAV1D_PREFIX/lib/pkgconfig"
     local PKG_CONFIG_PATH=""
@@ -319,20 +331,12 @@ build_arch() {
         exit 1
     fi
 
-    if [ "$ARCH" = "arm64" ]; then
-        EXTRA_CFLAGS="-arch arm64"
-        EXTRA_LDFLAGS="-arch arm64"
-    else
-        EXTRA_CFLAGS="-arch x86_64"
-        EXTRA_LDFLAGS="-arch x86_64"
-    fi
-
     "$FFMPEG_SRC/configure" \
         --prefix="$PREFIX" \
         --arch=$ARCH \
         --target-os=darwin \
-        --extra-cflags="$EXTRA_CFLAGS -mmacosx-version-min=13.0 -I$DAV1D_PREFIX/include" \
-        --extra-ldflags="$EXTRA_LDFLAGS -mmacosx-version-min=13.0 -L$DAV1D_PREFIX/lib" \
+        --extra-cflags="-arch $ARCH -mmacosx-version-min=13.0 -I$DAV1D_PREFIX/include" \
+        --extra-ldflags="-arch $ARCH -mmacosx-version-min=13.0 -L$DAV1D_PREFIX/lib" \
         --cc="clang" \
         "${COMMON_FLAGS[@]}"
 
@@ -347,13 +351,12 @@ build_arch() {
 # Also rewrites inter-library deps and the ffmpeg CLI binary.
 normalize_dylibs() {
     local PREFIX=$1
-    local LIBS_LOCAL=(libavcodec libavformat libavfilter libavutil libswresample libswscale)
 
     echo ""
     echo ">>> Normalizing dylib install_names (rpath)..."
 
     # Step 1: rename real dylibs to unversioned filenames, delete SONAME symlinks
-    for lib in "${LIBS_LOCAL[@]}"; do
+    for lib in "${LIBS[@]}"; do
         local REAL
         REAL=$(find "$PREFIX/lib" -maxdepth 1 -type f -name "${lib}.*.dylib" | head -n1)
         if [ -z "$REAL" ]; then
@@ -370,12 +373,12 @@ normalize_dylibs() {
     done
 
     # Step 2: rewrite inter-library references (each FFmpeg dylib may depend on the others)
-    for lib in "${LIBS_LOCAL[@]}"; do
+    for lib in "${LIBS[@]}"; do
         local DYLIB="$PREFIX/lib/${lib}.dylib"
         otool -L "$DYLIB" | tail -n +2 | awk '{print $1}' | while read -r dep; do
             local base
             base=$(basename "$dep")
-            for target in "${LIBS_LOCAL[@]}"; do
+            for target in "${LIBS[@]}"; do
                 if [[ "$base" == ${target}.*.dylib || "$base" == "${target}.dylib" ]]; then
                     install_name_tool -change "$dep" "@rpath/${target}.dylib" "$DYLIB"
                 fi
@@ -389,7 +392,7 @@ normalize_dylibs() {
         otool -L "$FFMPEG_BIN" | tail -n +2 | awk '{print $1}' | while read -r dep; do
             local base
             base=$(basename "$dep")
-            for target in "${LIBS_LOCAL[@]}"; do
+            for target in "${LIBS[@]}"; do
                 if [[ "$base" == ${target}.*.dylib || "$base" == "${target}.dylib" ]]; then
                     install_name_tool -change "$dep" "@rpath/${target}.dylib" "$FFMPEG_BIN"
                 fi
@@ -401,24 +404,28 @@ normalize_dylibs() {
     fi
 }
 
-# Build arm64 only (Apple Silicon)
-build_dav1d arm64
-build_arch arm64
-normalize_dylibs "$BUILD_DIR/install-arm64"
-
-# Stage arm64-only output as the install dir (no lipo needed for single-arch)
-echo ""
-echo ">>> Staging arm64 shared libraries..."
-
-UNIVERSAL_DIR="$BUILD_DIR/install-universal"
+INSTALL_DIR="$BUILD_DIR/install-$TARGET_ARCH"
 LIBS=(libavcodec libavformat libavfilter libavutil libswresample libswscale)
 
-rm -rf "$UNIVERSAL_DIR"
-mkdir -p "$UNIVERSAL_DIR/lib"
-cp -R "$BUILD_DIR/install-arm64/include" "$UNIVERSAL_DIR/include"
+build_dav1d "$TARGET_ARCH"
+build_arch "$TARGET_ARCH"
+normalize_dylibs "$INSTALL_DIR"
 
+# Check the build products before replacing the bundled copy.
+verify_arch() {
+    local ARTIFACT=$1
+    local ARCHS
+    ARCHS="$(lipo -archs "$ARTIFACT")"
+    if [[ "$ARCHS" != "$TARGET_ARCH" ]]; then
+        echo "ERROR: $ARTIFACT contains $ARCHS, expected $TARGET_ARCH" >&2
+        exit 1
+    fi
+}
+
+verify_arch "$BUILD_DIR/dav1d-install-$TARGET_ARCH/lib/libdav1d.a"
+verify_arch "$INSTALL_DIR/bin/ffmpeg"
 for lib in "${LIBS[@]}"; do
-    cp "$BUILD_DIR/install-arm64/lib/$lib.dylib" "$UNIVERSAL_DIR/lib/$lib.dylib"
+    verify_arch "$INSTALL_DIR/lib/$lib.dylib"
 done
 
 # Create framework directory structure (vendored as dylib bundle)
@@ -430,11 +437,13 @@ rm -rf "$FRAMEWORK_DIR"
 mkdir -p "$FRAMEWORK_DIR/lib"
 mkdir -p "$FRAMEWORK_DIR/include"
 mkdir -p "$FRAMEWORK_DIR/bin"
-cp "$BUILD_DIR/install-arm64/bin/ffmpeg" "$FRAMEWORK_DIR/bin/ffmpeg"
+cp "$INSTALL_DIR/bin/ffmpeg" "$FRAMEWORK_DIR/bin/ffmpeg"
 chmod +x "$FRAMEWORK_DIR/bin/ffmpeg"
 
-cp "$UNIVERSAL_DIR/lib/"*.dylib "$FRAMEWORK_DIR/lib/"
-cp -R "$UNIVERSAL_DIR/include/"* "$FRAMEWORK_DIR/include/"
+for lib in "${LIBS[@]}"; do
+    cp "$INSTALL_DIR/lib/$lib.dylib" "$FRAMEWORK_DIR/lib/"
+done
+cp -R "$INSTALL_DIR/include/"* "$FRAMEWORK_DIR/include/"
 
 # dav1d is absorbed into libavcodec.dylib via static linking during FFmpeg shared build.
 # No separate libdav1d shipped — dav1d's BSD-2-Clause license permits static absorption.
