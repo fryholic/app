@@ -34,18 +34,24 @@ final class MasterOutputLifecycleTests: XCTestCase {
         guard let drawable = layer.nextDrawable() else {
             throw XCTSkip("Offscreen CAMetalLayer drawable is unavailable")
         }
-        let rendered = try XCTUnwrap(renderer.renderBlended(
+        let (commandBuffer, texture) = try XCTUnwrap(renderer.renderBlended(
             renderSessionID: session,
             pixelBufferA: nil, pixelBufferB: nil,
             syphonTextureA: a, syphonTextureB: b,
             crossfade: crossfade, blendMode: 1, opacity: opacity,
             toDrawable: drawable, viewSize: CGSize(width: 2, height: 2)
         ))
-        rendered.0.commit()
-        rendered.0.waitUntilCompleted()
-        XCTAssertEqual(rendered.0.status, .completed)
+        if texture.storageMode == .managed {
+            // Refresh the CPU copy of the Metal texture before reading its pixels.
+            let blit = try XCTUnwrap(commandBuffer.makeBlitCommandEncoder())
+            blit.synchronize(resource: texture)
+            blit.endEncoding()
+        }
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        XCTAssertEqual(commandBuffer.status, .completed)
         var bytes = [UInt8](repeating: 0, count: 16)
-        rendered.1.getBytes(&bytes, bytesPerRow: 8, from: MTLRegionMake2D(0, 0, 2, 2), mipmapLevel: 0)
+        texture.getBytes(&bytes, bytesPerRow: 8, from: MTLRegionMake2D(0, 0, 2, 2), mipmapLevel: 0)
         return Array(bytes[0..<4])
     }
 
