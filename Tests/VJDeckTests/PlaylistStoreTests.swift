@@ -9,6 +9,10 @@ final class PlaylistStoreTests: XCTestCase {
             FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
         ).appendingPathComponent("VJDeck/playlists.json")
 
+        let intelURL = productionURL.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent(VJDeckStorage.profile)
+            .appendingPathComponent("playlists.json")
+        XCTAssertNotEqual(storeURL.standardizedFileURL.path, intelURL.standardizedFileURL.path)
         XCTAssertEqual(storeURL, PlaylistStore.defaultFileURLForTesting.resolvingSymlinksInPath())
         XCTAssertEqual(storeURL.lastPathComponent, "playlists.json")
         XCTAssertNotEqual(storeURL.standardizedFileURL.path, productionURL.standardizedFileURL.path)

@@ -16,13 +16,21 @@ final class HotCueCacheTests: XCTestCase {
         WaveformCache.clearHotCueSessionForTesting(for: sourceURL)
         let key = SHA256.hash(data: Data("\(sourceURL.lastPathComponent)|0".utf8))
             .map { String(format: "%02x", $0) }.joined()
-        let cacheDirectory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("VJDeck/waveforms", isDirectory: true)
+        let cacheDirectory = VJDeckStorage.waveforms
         for suffix in [".json", ".metadata.json"] {
             try? FileManager.default.removeItem(at: cacheDirectory.appendingPathComponent(key + suffix))
         }
         sourceURL = nil
         super.tearDown()
+    }
+
+    func testIntelCacheIsolation() {
+        XCTAssertEqual(VJDeckStorage.profile, "VJDeckIntelOptimized181")
+        let temp = FileManager.default.temporaryDirectory
+        let root = VJDeckStorage.cacheRoot()
+        XCTAssertEqual(root.deletingLastPathComponent().path, temp.path)
+        XCTAssertEqual(VJDeckStorage.waveforms.deletingLastPathComponent().path, root.path)
+        XCTAssertEqual(WebVideoCache.defaultRootDirectory().deletingLastPathComponent().path, root.path)
     }
 
     func testLegacyCacheRestoresEightEmptyHotCueSlots() throws {
@@ -450,8 +458,7 @@ final class HotCueCacheTests: XCTestCase {
     }
 
     private func cacheFile(suffix: String) -> URL {
-        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("VJDeck/waveforms", isDirectory: true)
+        VJDeckStorage.waveforms
             .appendingPathComponent(WaveformCache.hotCueSourceIdentifier(for: sourceURL) + suffix)
     }
 }

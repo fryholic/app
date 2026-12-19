@@ -168,7 +168,7 @@ final class AppSettings: ObservableObject {
     @Published var masterResolution: Int = {
         let ud = UserDefaults.standard
         let v = ud.integer(forKey: "masterResolution")
-        return v > 0 ? v : 1080
+        return v > 0 ? v : 720
     }() {
         didSet { UserDefaults.standard.set(masterResolution, forKey: "masterResolution") }
     }
@@ -177,7 +177,7 @@ final class AppSettings: ObservableObject {
     @Published var masterFrameRate: Int = {
         let ud = UserDefaults.standard
         let v = ud.integer(forKey: "masterFrameRate")
-        return v > 0 ? v : 60
+        return v > 0 ? v : 30
     }() {
         didSet { UserDefaults.standard.set(masterFrameRate, forKey: "masterFrameRate") }
     }

@@ -498,7 +498,7 @@ struct WaveformMetalView: NSViewRepresentable {
 
             let driver = AppDisplayLinkDriver(
                 label: "com.bada.VJDeck.waveform-display-link"
-            ) { [weak self] in
+            ) { [weak self] _, _ in
                 self?.render()
             }
             displayLink = driver

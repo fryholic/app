@@ -19,16 +19,14 @@ final class PCMAudioEngine {
     private var stretchCtx: SignalsmithStretchRef?
     private static let stretchBufferMax = 16384
     private var stretchInputBuffer = [Float](repeating: 0, count: PCMAudioEngine.stretchBufferMax)
-    // Signalsmith's own algorithmic output latency in seconds — added to
-    // `outputLatency` when MT is on so video sync accounts for the extra delay.
-    private var stretchLatencySeconds: Double = 0
-    // Cached latency values (in samples) so the render callback can compute
-    // `outputSeekLength` in Swift instead of bridging into C++ every time.
+    // Signalsmith reads ahead by its input latency plus the output latency
+    // at the priming rate. The cursor reported to the player stays at the cue.
     private var stretchInputLatencySamples: Int = 0
     private var stretchOutputLatencySamples: Int = 0
-    // Tracks whether last callback used the stretch path; when false→true we
-    // prime Signalsmith via `outputSeek` so the first output samples are
-    // aligned (no preRoll silence, no click at the rate=1.0 boundary).
+    private var stretchHistorySamples: Int = 0
+    // Audio thread only.
+    private var stretchLead = 0
+    private var stretchPrimeRate = 1.0
     private var wasStretchPath: Bool = false
     // Signalsmith is NOT thread-safe. When `seek`/`load` need to invalidate its
     // internal state they set this flag (under `stateLock`); the render callback
@@ -79,7 +77,7 @@ final class PCMAudioEngine {
     // Prevent an in-flight render callback from overwriting a seek/pause/stop
     // position with the stale local position it captured before the jump.
     private var _positionGeneration: UInt64 = 0
-    // When true, `currentTime` applies HW+stretch output latency compensation
+    // When true, `currentTime` applies device latency compensation
     // (scaled by `_playbackRate` for forward; reverse skips via its own
     // branch). Set by play()/seek-while-playing/endScratch-while-playing.
     // Cleared by stop()/seek-while-paused/endScratch-while-paused/load() and
@@ -88,6 +86,41 @@ final class PCMAudioEngine {
     // axis the freeze uses, so the next play press has no `rate × latency`
     // forward jump. Also cleared by setRate when exiting reverse.
     private var _latencyDisplay: Bool = false
+
+    // One snapshot per deck, published together with the render result under
+    // stateLock. Position uses 44.1 kHz source samples, time uses CA seconds.
+    private struct RenderAnchor {
+        let time: Double
+        let position: Double
+        let rate: Double
+        let duration: Double
+        let generation: UInt64
+    }
+    private var anchor: RenderAnchor?
+    private var clockRevision: UInt64 = 0
+    private var outputClock: Double = 0
+    private var renderedPrimeRate: Double?
+    // A tempo change reaches the listener after the already buffered audio.
+    // Blend the rate used for delay compensation across that interval.
+    private struct HeardTempo {
+        var from: Double = 1
+        var to: Double = 1
+        var start: Double = 0
+        var duration: Double = 0
+
+        func value(at time: Double) -> Double {
+            guard duration > 0, time < start + duration else { return to }
+            return from + (to - from) * max(0, time - start) / duration
+        }
+    }
+    private var heardTempo = HeardTempo()
+
+    // Discard a stale projection without discarding samples consumed by a
+    // concurrent render. Only seeks and other position jumps discard those.
+    private func invalidateClockLocked() {
+        clockRevision &+= 1
+        anchor = nil
+    }
 
     init() {
         stateLock.initialize(to: os_unfair_lock())
@@ -152,7 +185,7 @@ final class PCMAudioEngine {
         if let ctx = stretchCtx {
             stretchInputLatencySamples = Int(SignalsmithStretchInputLatency(ctx))
             stretchOutputLatencySamples = Int(SignalsmithStretchOutputLatency(ctx))
-            stretchLatencySeconds = Double(stretchOutputLatencySamples) / sampleRate
+            stretchHistorySamples = Int(SignalsmithStretchSeekLength(ctx))
             warmUpStretch(ctx)
         }
 
@@ -425,14 +458,32 @@ final class PCMAudioEngine {
             }
         }
 
-        let totalFrames = deviceLatency + safetyOffset + bufferFrames + streamLatency
-        return Double(totalFrames) / sampleRate
+        var rate = 0.0
+        var rateSize = UInt32(MemoryLayout<Double>.size)
+        var rateAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate, mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        if AudioObjectGetPropertyData(deviceID, &rateAddress, 0, nil, &rateSize, &rate) != noErr { rate = 0 }
+        return Self.latencySeconds(frames: [deviceLatency, safetyOffset, bufferFrames, streamLatency],
+                                   deviceSampleRate: rate, fallbackSampleRate: sampleRate)
+    }
+
+    // Core Audio reports these counts in hardware frames, even when the
+    // source node runs at a different rate.
+    static func latencySeconds(frames: [UInt32], deviceSampleRate: Double, fallbackSampleRate: Double) -> Double {
+        let rate = deviceSampleRate.isFinite && deviceSampleRate > 0 ? deviceSampleRate : fallbackSampleRate
+        return frames.reduce(0.0) { $0 + Double($1) } / rate
     }
 
     /// Force Signalsmith to allocate its internal `std::vector` buffers once
     /// here (on engine setup) so the first real render callback doesn't pay
     /// the allocation cost — which was contributing to HALC IO overruns.
     private func warmUpStretch(_ ctx: SignalsmithStretchRef) {
+        if stretchHistorySamples + stretchOutputLatencySamples <= Self.stretchBufferMax {
+            stretchInputBuffer.withUnsafeBufferPointer {
+                SignalsmithStretchPrimeMono(ctx, $0.baseAddress, Int32(stretchHistorySamples), Int32(stretchOutputLatencySamples))
+            }
+        }
         let n = 1024
         var dummyOut = [Float](repeating: 0, count: n)
         stretchInputBuffer.withUnsafeBufferPointer { inBuf in
@@ -449,8 +500,11 @@ final class PCMAudioEngine {
     /// for accurate hardware/buffer/stream delay.
     private func updateChainLatency(engine: AVAudioEngine, sourceNode: AVAudioSourceNode, reason: String) {
         let audioHW = queryDeviceOutputLatency(engine: engine)
+        os_unfair_lock_lock(stateLock)
         outputLatency = audioHW
-        print("[PCMAudio] \(reason). Audio HW latency: \(String(format: "%.1f", audioHW * 1000))ms (Signalsmith adds \(String(format: "%.1f", stretchLatencySeconds * 1000))ms when MT on), running: \(engine.isRunning)")
+        invalidateClockLocked()
+        os_unfair_lock_unlock(stateLock)
+        print("[PCMAudio] \(reason). Audio HW latency: \(String(format: "%.1f", audioHW * 1000))ms, running: \(engine.isRunning)")
     }
 
     // MARK: - Render (audio thread)
@@ -461,6 +515,7 @@ final class PCMAudioEngine {
         guard let outBuf = abl.first, let outData = outBuf.mData else { return noErr }
         let out = outData.assumingMemoryBound(to: Float.self)
 
+        let renderTime = CACurrentMediaTime()
         // Read state under lock
         os_unfair_lock_lock(stateLock)
         // Re-anchor the freeze timer to the first render after play/seek/endScratch.
@@ -468,8 +523,9 @@ final class PCMAudioEngine {
         // callback actually runs — the gap causes the freeze to expire early and
         // display briefly shows `pos/SR - latency` while `_position` hasn't
         // advanced yet, producing a visible micro-dip.
-        if _needsPlayStartAnchor && _isPlaying {
-            _playStartWallTime = CACurrentMediaTime()
+        let startsPlayback = _needsPlayStartAnchor && _isPlaying
+        if startsPlayback {
+            _playStartWallTime = renderTime
             _needsPlayStartAnchor = false
         }
         let localSamples = samples   // O(1) ref bump
@@ -478,6 +534,8 @@ final class PCMAudioEngine {
         let localCount = min(sampleCount, _playableEndSample)
         var pos = _position
         let positionGeneration = _positionGeneration
+        let revision = clockRevision
+        let renderStartPosition = pos
         let rate = _rate
         let vol = _volume * _gain
         let playing = _isPlaying
@@ -539,49 +597,33 @@ final class PCMAudioEngine {
             }
 
         } else if masterTempo && playbackRate > 0, let ctx = stretchCtx {
-            // Master tempo path — always routed through Signalsmith when MT is on
-            // (no path switching at rate=1.0 boundary). First entry primes via
-            // `outputSeek` so initial output is aligned (no preRoll silence).
+            // Prime from actual history around the cue (#96). Feed the
+            // stretcher from ahead of the playhead, never from before it.
             let sc = Double(localCount)
-
-            if pendingStretchReset {
-                // `outputSeek` (triggered below via wasStretchPath=false) calls
-                // reset() internally, so no explicit Reset here.
-                wasStretchPath = false
-            }
-
+            if pendingStretchReset { wasStretchPath = false }
             if !wasStretchPath {
                 stretchInputRemainder = 0
-                // Same formula as Signalsmith's `outputSeekLength(rate)`, computed
-                // in Swift from cached constants to avoid a bridge call per prime.
-                let seekLen = stretchInputLatencySamples
-                    + Int((playbackRate * Double(stretchOutputLatencySamples)).rounded())
-                if seekLen > 0 && seekLen <= Self.stretchBufferMax {
+                stretchPrimeRate = playbackRate
+                let history = stretchHistorySamples
+                let preRoll = Int((playbackRate * Double(stretchOutputLatencySamples)).rounded())
+                stretchLead = stretchInputLatencySamples + preRoll
+                if history + preRoll <= Self.stretchBufferMax {
+                    let first = Int(pos) + stretchInputLatencySamples - history
                     stretchInputBuffer.withUnsafeMutableBufferPointer { buf in
-                        let inputPtr = buf.baseAddress!
-                        let startIdx = Int(pos) - seekLen
-                        if startIdx >= 0 && startIdx + seekLen <= localCount {
-                            localSamples.withUnsafeBufferPointer { src in
-                                _ = memcpy(inputPtr, src.baseAddress! + startIdx,
-                                           seekLen * MemoryLayout<Float>.size)
-                            }
-                        } else {
-                            for i in 0..<seekLen {
-                                let idx = startIdx + i
-                                if idx >= 0, idx < localCount {
-                                    inputPtr[i] = localSamples[idx]
-                                } else if looping {
-                                    let wrapped = ((idx % localCount) + localCount) % localCount
-                                    inputPtr[i] = localSamples[wrapped]
-                                } else {
-                                    inputPtr[i] = 0
-                                }
+                        for i in 0..<(history + preRoll) {
+                            let idx = first + i
+                            if idx >= 0 && idx < localCount {
+                                buf[i] = localSamples[idx]
+                            } else if looping {
+                                buf[i] = localSamples[((idx % localCount) + localCount) % localCount]
+                            } else {
+                                buf[i] = 0
                             }
                         }
+                        SignalsmithStretchPrimeMono(ctx, buf.baseAddress, Int32(history), Int32(preRoll))
                     }
-                    stretchInputBuffer.withUnsafeBufferPointer { buf in
-                        SignalsmithStretchOutputSeekMono(ctx, buf.baseAddress, Int32(seekLen))
-                    }
+                } else {
+                    SignalsmithStretchReset(ctx)
                 }
             }
 
@@ -592,7 +634,7 @@ final class PCMAudioEngine {
 
             stretchInputBuffer.withUnsafeMutableBufferPointer { buf in
                 let inputPtr = buf.baseAddress!
-                let startIdx = Int(pos)
+                let startIdx = Int(pos) + stretchLead
                 if startIdx >= 0 && startIdx + inputCount <= localCount {
                     // Fast path: contiguous in-bounds slice — bulk copy.
                     localSamples.withUnsafeBufferPointer { src in
@@ -722,6 +764,23 @@ final class PCMAudioEngine {
         if positionGeneration == _positionGeneration && !(scrubbing && !_isScrubbing) {
             _position = pos
             _stretchInputRemainder = stretchInputRemainder
+            if playing && !scrubbing {
+                let slope = wasStretchPath ? playbackRate : (abs(rate - 1) < 0.001 ? 1 : rate)
+                let duration = Double(frames) / sampleRate
+                let window = outputLatency + (wasStretchPath ? Double(stretchOutputLatencySamples) / sampleRate : 0)
+                if startsPlayback || renderedPrimeRate != (wasStretchPath ? stretchPrimeRate : nil) {
+                    heardTempo = HeardTempo(from: slope, to: slope)
+                } else if heardTempo.to != slope {
+                    heardTempo = HeardTempo(from: heardTempo.value(at: outputClock), to: slope,
+                                            start: outputClock, duration: window)
+                }
+                renderedPrimeRate = wasStretchPath ? stretchPrimeRate : nil
+                outputClock += duration
+                if revision == clockRevision {
+                    anchor = RenderAnchor(time: renderTime, position: renderStartPosition, rate: slope,
+                                          duration: duration, generation: positionGeneration)
+                }
+            }
         }
         os_unfair_lock_unlock(stateLock)
 
@@ -737,6 +796,7 @@ final class PCMAudioEngine {
         _pendingStretchReset = true
         _stretchInputRemainder = 0
         _isPlaying = true
+        invalidateClockLocked()
         _playStartWallTime = CACurrentMediaTime()
         _playStartPos = _position
         _latencyDisplay = true
@@ -746,32 +806,13 @@ final class PCMAudioEngine {
 
     func pause() {
         os_unfair_lock_lock(stateLock)
+        if _isPlaying && !_isScrubbing && _latencyDisplay && _playbackRate > 0 {
+            _position = max(0, displayedPositionLocked(target: nil, now: CACurrentMediaTime()))
+        }
         _isPlaying = false
+        _latencyDisplay = false
         _stretchInputRemainder = 0
         _positionGeneration &+= 1
-        if _latencyDisplay && _playbackRate > 0 {
-            // Collapse the latency-compensated display into raw pos: rewind
-            // `_position` to the last-displayed source position, then clear
-            // `_latencyDisplay`. Keeps the same visible position across pause
-            // and eliminates the `rate × latency` forward jump that used to
-            // happen at the next play press (when freeze showed raw pos while
-            // paused formula was `pos − rate × latency`). Pause during priming
-            // freezes at `_playStartPos`; steady state collapses `pos − rate
-            // × latency`. HW buffer still plays its pre-pause tail, so rapid
-            // pause→play within `latency` can briefly duplicate audio — a
-            // rare trade-off accepted for smooth visuals.
-            let extra = _masterTempo ? stretchLatencySeconds : 0
-            let freezeDuration = outputLatency + extra
-            let elapsed = CACurrentMediaTime() - _playStartWallTime
-            let displayPos: Double
-            if elapsed < freezeDuration {
-                displayPos = _playStartPos
-            } else {
-                displayPos = _position - _playbackRate * freezeDuration * sampleRate
-            }
-            _position = max(0, displayPos)
-            _latencyDisplay = false
-        }
         os_unfair_lock_unlock(stateLock)
     }
 
@@ -814,63 +855,87 @@ final class PCMAudioEngine {
 
     // MARK: - Properties
 
-    /// Playback position aligned with audible output — single time axis for
-    /// waveform, cue markers, video sync, and seek targets.
-    /// - Scratching: returns raw drag position so display tracks the finger.
-    /// - Reverse playback: returns raw engine pos (skips forward's latency
-    ///   formula — `pos − latency` is wrong in reverse and switching signs
-    ///   at forward↔reverse transitions produced a 2×latency snap). Pairs
-    ///   with `setRate()` clearing `_latencyDisplay` on reverse→forward exit.
-    /// - Forward, priming (first `freezeDuration` after play/seek/endScratch):
-    ///   freezes at `_playStartPos` so display doesn't dip during HW buffer
-    ///   priming while audio is still inaudible.
-    /// - Forward, post-priming: `pos − playbackRate × freezeDuration`, which
-    ///   equals the audible source position for any forward rate (1.0x gives
-    ///   `pos − latency`; 1.2x gives `pos − 1.2 × latency`, etc.). Transition
-    ///   from freeze is continuous at any rate because `pos` at priming end
-    ///   equals `_playStartPos + rate × freezeDuration × SR`.
-    /// - Paused: returns raw `pos`. `pause()` rewinds `_position` to the
-    ///   last-displayed (audible) position and clears `_latencyDisplay` so
-    ///   paused display and next-play freeze share the same raw axis — zero
-    ///   jump at play press.
+    /// Playback control and end-of-range checks use the rendered clock.
     var currentTime: Double {
         os_unfair_lock_lock(stateLock)
-        if _isScrubbing {
-            let pos = _scratchPrevPos
-            os_unfair_lock_unlock(stateLock)
-            return max(0, pos / sampleRate)
-        }
-        let pos = _position
-        let playing = _isPlaying
-        let useLatency = _latencyDisplay
-        let reverse = _playbackRate < 0
-        let playbackRate = _playbackRate
-        let extra = _masterTempo ? stretchLatencySeconds : 0
-        let playStartWall = _playStartWallTime
-        let playStartPos = _playStartPos
+        let position = displayedPositionLocked(target: nil, now: CACurrentMediaTime())
         os_unfair_lock_unlock(stateLock)
-        // Reverse playback: use raw engine pos. Forward presentation formula
-        // (`pos - latency`) doesn't apply (engine pos is behind audible during
-        // reverse), and switching formulas at direction transitions caused
-        // a 2×latency snap. Raw pos → display lags audible by `latency`, but
-        // no jumps at enter/exit — and reverse exit pairs with the
-        // `setRate()` `_latencyDisplay` clear for clean forward handoff.
-        if !useLatency || reverse {
-            return max(0, pos / sampleRate)
-        }
-        // Forward: rate-scaled latency. Engine pos advances at `rate × SR` so
-        // `pos − rate × latency` is the audible source position for any
-        // forward rate (1.0x ≡ `pos − latency`; 1.2x ≡ `pos − 1.2 × latency`,
-        // etc.). Eliminates the steady-state drift that `pos − latency`
-        // produced at non-unity rates.
-        let freezeDuration = outputLatency + extra
-        if playing && CACurrentMediaTime() - playStartWall < freezeDuration {
-            return max(0, playStartPos / sampleRate)
-        }
-        let displayLatency = playbackRate * freezeDuration
-        return max(0, pos / sampleRate - displayLatency)
+        return max(0, position / sampleRate)
     }
 
+    /// Read-only display clock. A view asking for a future vsync must not
+    /// advance the player's stop, pause, scratch or cue position.
+    func videoFrameTime(at targetTimestamp: Double) -> Double {
+        let now = CACurrentMediaTime()
+        os_unfair_lock_lock(stateLock)
+        let position = displayedPositionLocked(target: targetTimestamp, now: now)
+        os_unfair_lock_unlock(stateLock)
+        return max(0, position / sampleRate)
+    }
+
+    struct VideoFrameClock {
+        let time: Double
+        let rate: Double
+        let generation: UInt64
+        let revision: UInt64
+        let advancing: Bool
+    }
+
+    /// Master must read the slope of the rendered signal, including soft-sync
+    /// and tempo changes, from the same render snapshot as the media time.
+    func videoFrameClock(at target: Double) -> VideoFrameClock {
+        let now = CACurrentMediaTime()
+        os_unfair_lock_lock(stateLock)
+        defer { os_unfair_lock_unlock(stateLock) }
+        let position = displayedPositionLocked(target: target, now: now)
+        let projection = projectionAnchorLocked(at: target, now: now)
+        let advancing = projection.map {
+            target >= $0.time && target <= $0.time + $0.duration + 0.050 &&
+            (!_latencyDisplay || target >= _playStartWallTime + outputLatency)
+        } ?? false
+        return VideoFrameClock(time: max(0, position / sampleRate),
+                               rate: projection?.rate ?? _playbackRate,
+                               generation: _positionGeneration, revision: clockRevision,
+                               advancing: _isPlaying && !_isScrubbing && !_needsPlayStartAnchor && advancing)
+    }
+
+    private func projectionAnchorLocked(at target: Double, now: Double) -> RenderAnchor? {
+        guard target.isFinite, target > 0, let anchor,
+              anchor.generation == _positionGeneration, anchor.rate > 0,
+              now - anchor.time <= anchor.duration + 0.005 else { return nil }
+        return anchor
+    }
+
+    private func displayedPositionLocked(target: Double?, now: Double) -> Double {
+        if _isScrubbing { return _scratchPrevPos }
+        guard _isPlaying, _playbackRate > 0 else { return _position }
+        if _needsPlayStartAnchor { return _playStartPos }
+        var position = _position
+        var clock = outputClock
+        var time = now
+        if let target, let anchor = projectionAnchorLocked(at: target, now: now) {
+            // At most 50 ms beyond the buffer, enough for a 24 Hz screen.
+            // During a device stall the condition above holds at the end.
+            let elapsed = min(max(0, target - anchor.time), anchor.duration + 0.050)
+            position = anchor.position + elapsed * anchor.rate * sampleRate
+            clock += elapsed - anchor.duration
+            time = anchor.time + elapsed
+        }
+        if _latencyDisplay {
+            if time < _playStartWallTime + outputLatency { return _playStartPos }
+            let tempo = heardTempo.value(at: clock)
+            position -= tempo * outputLatency * sampleRate
+            if let primeRate = renderedPrimeRate {
+                position -= (tempo - primeRate) * Double(stretchOutputLatencySamples)
+            }
+        }
+        let length = Double(min(sampleCount, _playableEndSample))
+        if _isLooping && length > 0 {
+            position = position.truncatingRemainder(dividingBy: length)
+            if position < 0 { position += length }
+        }
+        return position
+    }
 
     var isPlaying: Bool {
         os_unfair_lock_lock(stateLock)
@@ -888,7 +953,11 @@ final class PCMAudioEngine {
         }
         set {
             os_unfair_lock_lock(stateLock)
-            _isLooping = newValue
+            if _isLooping != newValue {
+                invalidateClockLocked()
+                _pendingStretchReset = true
+                _isLooping = newValue
+            }
             os_unfair_lock_unlock(stateLock)
         }
     }
@@ -902,12 +971,17 @@ final class PCMAudioEngine {
             endSample = .max
         }
         os_unfair_lock_lock(stateLock)
-        _playableEndSample = endSample
+        if _playableEndSample != endSample {
+            invalidateClockLocked()
+            _pendingStretchReset = true
+            _playableEndSample = endSample
+        }
         os_unfair_lock_unlock(stateLock)
     }
 
     func setRate(_ rate: Float) {
         os_unfair_lock_lock(stateLock)
+        if Double(rate) != _playbackRate { invalidateClockLocked() }
         let wasReverse = _playbackRate < 0
         _playbackRate = Double(rate)
         if _masterTempo && rate > 0 {
@@ -928,6 +1002,7 @@ final class PCMAudioEngine {
 
     func setMasterTempo(_ enabled: Bool) {
         os_unfair_lock_lock(stateLock)
+        if _masterTempo != enabled { invalidateClockLocked() }
         _masterTempo = enabled
         let rate = Float(_playbackRate)
         if enabled && rate > 0 {
@@ -1046,9 +1121,26 @@ final class PCMAudioEngine {
         if let ctx = stretchCtx {
             stretchInputLatencySamples = Int(SignalsmithStretchInputLatency(ctx))
             stretchOutputLatencySamples = Int(SignalsmithStretchOutputLatency(ctx))
-            stretchLatencySeconds = Double(stretchOutputLatencySamples) / sampleRate
+            stretchHistorySamples = Int(SignalsmithStretchSeekLength(ctx))
             warmUpStretch(ctx)
         }
+    }
+
+    /// Use deterministic timestamps so a slow test host cannot turn a normal
+    /// display tick into a device stall or vice versa.
+    func videoTimeForTesting(offset: Double, callbackAge: Double = 0) -> Double {
+        os_unfair_lock_lock(stateLock)
+        let start = anchor?.time ?? CACurrentMediaTime()
+        let position = displayedPositionLocked(target: start + offset, now: start + callbackAge)
+        os_unfair_lock_unlock(stateLock)
+        return max(0, position / sampleRate)
+    }
+
+    func setOutputLatencyForTesting(_ seconds: Double) {
+        os_unfair_lock_lock(stateLock)
+        outputLatency = seconds
+        invalidateClockLocked()
+        os_unfair_lock_unlock(stateLock)
     }
 
     var offlinePositionSamples: Double {

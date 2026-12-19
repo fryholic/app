@@ -39,6 +39,24 @@ struct VideoVertexUniforms {
 }
 
 final class MetalRenderer {
+    /// MTLTexture alone does not keep the Core Video mapping alive. One
+    /// immutable owner per source frame follows the GPU work, not the view.
+    final class FrameResources: @unchecked Sendable {
+        let pixelBuffer: CVPixelBuffer
+        let primary: CVMetalTexture
+        let chroma: CVMetalTexture?
+
+        init(_ pixelBuffer: CVPixelBuffer, _ primary: CVMetalTexture, _ chroma: CVMetalTexture? = nil) {
+            self.pixelBuffer = pixelBuffer
+            self.primary = primary
+            self.chroma = chroma
+        }
+
+        func retainUntilCompleted(_ command: MTLCommandBuffer) {
+            command.addCompletedHandler { [self] _ in withExtendedLifetime(self) {} }
+        }
+    }
+
     private struct StillImageCacheKey: Equatable {
         let sourceID: MediaRenderSourceID
         let transform: MediaRenderTransform
@@ -73,7 +91,12 @@ final class MetalRenderer {
         CVMetalTextureCacheCreate(nil, nil, device, nil, &cache)
         self.textureCache = cache
 
-        guard let library = device.makeDefaultLibrary(),
+        #if VJDECK_TESTING
+        let shaderLibrary = try? device.makeDefaultLibrary(bundle: Bundle(for: MetalRenderer.self))
+        #else
+        let shaderLibrary = device.makeDefaultLibrary()
+        #endif
+        guard let library = shaderLibrary,
               let vertexFunction = library.makeFunction(name: "videoQuadVertex"),
               let bgraFragment = library.makeFunction(name: "videoQuadFragment"),
               let yuvFragment = library.makeFunction(name: "yuvToRGBFragment") else {
@@ -139,7 +162,7 @@ final class MetalRenderer {
     }
 
     /// Create BGRA texture from pixel buffer (AVPlayer / swscale output)
-    func texture(from pixelBuffer: CVPixelBuffer) -> MTLTexture? {
+    func bgraTexture(from pixelBuffer: CVPixelBuffer) -> (texture: MTLTexture, resources: FrameResources)? {
         guard let cache = textureCache else { return nil }
 
         let width = CVPixelBufferGetWidth(pixelBuffer)
@@ -151,8 +174,9 @@ final class MetalRenderer {
             .bgra8Unorm, width, height, 0, &cvTexture
         )
 
-        guard status == kCVReturnSuccess, let cvTex = cvTexture else { return nil }
-        return CVMetalTextureGetTexture(cvTex)
+        guard status == kCVReturnSuccess, let cvTex = cvTexture,
+              let texture = CVMetalTextureGetTexture(cvTex) else { return nil }
+        return (texture, FrameResources(pixelBuffer, cvTex))
     }
 
     /// Create Y + UV textures from an 8-bit NV12 or 10-bit p010 pixel buffer
@@ -160,9 +184,29 @@ final class MetalRenderer {
     /// 16-bit components; sampling via `.r16Unorm`/`.rg16Unorm` yields
     /// normalized floats nearly identical to the 8-bit case, so the same
     /// yuvToRGBFragment shader renders both correctly.
-    func texturesNV12(from pixelBuffer: CVPixelBuffer) -> (y: MTLTexture, uv: MTLTexture)? {
-        guard let cache = textureCache else { return nil }
+    typealias Planes = (y: MTLTexture, uv: MTLTexture, resources: FrameResources)
+    private let mappingLock = NSLock()
+    private var mappedPlanes: Planes?
 
+    /// The deck and Master can see the same immutable decoder surface in
+    /// either order. Never key this by PTS: another load can start at zero.
+    func texturesNV12(from pixelBuffer: CVPixelBuffer) -> Planes? {
+        guard let cache = textureCache else { return nil }
+        return mappingLock.withLock {
+            if let mappedPlanes, mappedPlanes.resources.pixelBuffer === pixelBuffer {
+                return mappedPlanes
+            }
+            let planes = Self.mapPlanes(pixelBuffer, cache: cache)
+            mappedPlanes = planes
+            return planes
+        }
+    }
+
+    func releaseMapping() {
+        mappingLock.withLock { mappedPlanes = nil }
+    }
+
+    static func mapPlanes(_ pixelBuffer: CVPixelBuffer, cache: CVMetalTextureCache) -> Planes? {
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
         let fmt = CVPixelBufferGetPixelFormatType(pixelBuffer)
@@ -189,7 +233,7 @@ final class MetalRenderer {
         guard uvStatus == kCVReturnSuccess, let uvRef = uvTexRef,
               let uvTex = CVMetalTextureGetTexture(uvRef) else { return nil }
 
-        return (y: yTex, uv: uvTex)
+        return (yTex, uvTex, FrameResources(pixelBuffer, yRef, uvRef))
     }
 
     static func isNV12(_ pixelBuffer: CVPixelBuffer) -> Bool {
@@ -382,6 +426,19 @@ final class MetalRenderer {
         return rpd
     }
 
+    /// Without a subscriber there is no need for a second, source-sized
+    /// canvas. Sample the two planes directly in the fitted preview.
+    func renderYUV(yTexture: MTLTexture, uvTexture: MTLTexture, toDrawable drawable: CAMetalDrawable,
+                   viewSize: CGSize) -> MTLCommandBuffer? {
+        let pass = Self.renderPassDescriptor(for: drawable)
+        guard let commands = commandQueue.makeCommandBuffer(),
+              let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return nil }
+        encodeYUVRender(encoder: encoder, yTexture: yTexture, uvTexture: uvTexture, viewSize: viewSize)
+        encoder.endEncoding()
+        commands.present(drawable)
+        return commands
+    }
+
     func clearDrawable(_ drawable: CAMetalDrawable) {
         let rpd = Self.renderPassDescriptor(for: drawable)
         guard let commandBuffer = commandQueue.makeCommandBuffer(),
@@ -391,13 +448,14 @@ final class MetalRenderer {
         commandBuffer.commit()
     }
 
-    func render(texture: MTLTexture, toDrawable drawable: CAMetalDrawable, viewSize: CGSize) {
+    func render(texture: MTLTexture, toDrawable drawable: CAMetalDrawable, viewSize: CGSize, retaining resources: FrameResources) {
         let rpd = Self.renderPassDescriptor(for: drawable)
         guard let commandBuffer = commandQueue.makeCommandBuffer(),
               let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else { return }
         encodeRender(encoder: encoder, texture: texture, viewSize: viewSize)
         encoder.endEncoding()
         commandBuffer.present(drawable)
+        resources.retainUntilCompleted(commandBuffer)
         commandBuffer.commit()
     }
 
@@ -426,14 +484,13 @@ final class MetalRenderer {
     /// Applies a still-image transform into a stable source-resolution canvas,
     /// then presents that exact transformed frame in the deck preview. The
     /// returned texture is suitable for Syphon publishing.
-    func renderStillImageAndGetTexture(
+    private func prepareStillImage(
         texture: MTLTexture,
-        toDrawable drawable: CAMetalDrawable,
         viewSize: CGSize,
         transform: MediaRenderTransform,
         sourceID: MediaRenderSourceID,
-        contentMode: MediaContentMode = .fit
-    ) -> (MTLCommandBuffer, MTLTexture)? {
+        contentMode: MediaContentMode
+    ) -> (MTLCommandBuffer, MTLTexture, StillImageCacheKey)? {
         stillImageLock.lock()
         defer { stillImageLock.unlock() }
 
@@ -492,23 +549,42 @@ final class MetalRenderer {
                 contentMode: contentMode
             )
             encoder.endEncoding()
-            stillImageCacheKey = cacheKey
+            // The caller may fail to get a drawable and discard this buffer.
+            // Do not advertise an offscreen pass that has not been submitted.
+            stillImageCacheKey = nil
         }
+        return (commandBuffer, stillImageTexture, cacheKey)
+    }
 
+    func renderStillImageAndGetTexture(
+        texture: MTLTexture,
+        acquireDrawable: () -> CAMetalDrawable?,
+        viewSize: CGSize,
+        transform: MediaRenderTransform,
+        sourceID: MediaRenderSourceID,
+        contentMode: MediaContentMode = .fit
+    ) -> (MTLCommandBuffer, MTLTexture)? {
+        // Never block releaseStillImageResources on the layer's drawable pool.
+        guard let (commandBuffer, canvas, cacheKey) = prepareStillImage(
+            texture: texture, viewSize: viewSize, transform: transform, sourceID: sourceID, contentMode: contentMode
+        ), let drawable = acquireDrawable() else { return nil }
         let drawablePass = Self.renderPassDescriptor(for: drawable)
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: drawablePass) else {
             return nil
         }
         encodeRender(
             encoder: encoder,
-            texture: stillImageTexture,
+            texture: canvas,
             viewSize: viewSize,
             contentMode: contentMode
         )
         encoder.endEncoding()
 
         commandBuffer.present(drawable)
-        return (commandBuffer, stillImageTexture)
+        stillImageLock.withLock {
+            if stillImageTexture === canvas { stillImageCacheKey = cacheKey }
+        }
+        return (commandBuffer, canvas)
     }
 
     func releaseStillImageResources() {
@@ -519,7 +595,9 @@ final class MetalRenderer {
         stillImageCacheKey = nil
     }
 
-    func renderYUVAndGetTexture(yTexture: MTLTexture, uvTexture: MTLTexture, toDrawable drawable: CAMetalDrawable, viewSize: CGSize) -> (MTLCommandBuffer, MTLTexture)? {
+    func renderYUVAndGetTexture(yTexture: MTLTexture, uvTexture: MTLTexture,
+                                toDrawable acquireDrawable: @autoclosure () -> CAMetalDrawable?,
+                                viewSize: CGSize) -> (MTLCommandBuffer, MTLTexture)? {
         guard let commandBuffer = commandQueue.makeCommandBuffer() else { return nil }
 
         let w = yTexture.width
@@ -548,6 +626,7 @@ final class MetalRenderer {
         }
 
         // Pass 2: BGRA to drawable
+        guard let drawable = acquireDrawable() else { return nil }
         let rpd = Self.renderPassDescriptor(for: drawable)
         if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) {
             encodeRender(encoder: encoder, texture: offscreen, viewSize: viewSize)
@@ -559,6 +638,7 @@ final class MetalRenderer {
     }
 
     func flushTextureCache() {
+        releaseMapping()
         if let cache = textureCache {
             CVMetalTextureCacheFlush(cache, 0)
         }

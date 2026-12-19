@@ -27,8 +27,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        AppUpdater.shared.checkOnLaunch()
-
         Task(priority: .utility) {
             _ = try? await WebVideoCache.shared.enforceLimit(
                 maximumBytes: WebVideoCachePolicy.currentMaximumBytes()
@@ -59,26 +57,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        let updater = AppUpdater.shared
-        let restarting = updater.isRestartingToUpdate
         let alert = NSAlert()
-        alert.messageText = restarting ? "Restart VJDeck to Update?" : "Quit VJDeck?"
-        if let version = updater.readyVersion {
-            alert.informativeText = restarting
-                ? "Playback and live output will stop while VJDeck \(version) is installed."
-                : "VJDeck \(version) will be installed after quitting."
-        }
-        alert.addButton(withTitle: restarting ? "Restart to Update" : "Quit")
+        alert.messageText = "Quit VJDeck?"
+        alert.addButton(withTitle: "Quit")
         alert.addButton(withTitle: "Cancel")
         alert.alertStyle = .warning
         guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
-        if !updater.installPendingUpdateOnTermination(), restarting {
-            let failure = NSAlert()
-            failure.messageText = "Update could not start"
-            failure.informativeText = "VJDeck will stay open. You can download the update from Settings."
-            failure.runModal()
-            return .terminateCancel
-        }
         return .terminateNow
     }
 
@@ -90,7 +74,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             print("[Waveform] Some hot cue edits could not be saved before termination")
         }
         PlaylistStore.flushPendingWrites()
-        FFmpegDecoder.cleanupTempFiles()
         OSCService.shared.stop()
     }
 

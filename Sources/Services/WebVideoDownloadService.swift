@@ -747,10 +747,7 @@ actor WebVideoCache {
     nonisolated static func defaultRootDirectory(
         fileManager: FileManager = .default
     ) -> URL {
-        let caches = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? fileManager.temporaryDirectory
-        return caches
-            .appendingPathComponent("VJDeck", isDirectory: true)
+        VJDeckStorage.cacheRoot(fileManager: fileManager)
             .appendingPathComponent("web-media", isDirectory: true)
     }
 

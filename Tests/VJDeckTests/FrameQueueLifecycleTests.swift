@@ -46,6 +46,60 @@ final class FrameQueueLifecycleTests: XCTestCase {
         XCTAssertTrue(queue.isEmpty)
     }
 
+    func testReusedSampleKeepsSeparateLoadSeekAndLoopIdentities() throws {
+        let queue = FrameQueue(capacity: 4)
+        let sample = try frame(0.5)
+        // Reuse the very same CVPixelBuffer across a seek, a loop and a reload.
+        // A renderer can still be holding the first sample when the queue resets.
+        let passes: [(Int, UInt64, UInt64)] = [(7, 1, 0), (7, 2, 0), (7, 2, 1), (8, 0, 0)]
+        var held: [DecodedFrame] = []
+        for (load, seek, loop) in passes {
+            let generation = PlaybackGeneration(seek: seek, loop: loop)
+            XCTAssertTrue(queue.enqueue(sample.tagged(loadID: load, generation: generation, path: .cacheQueue)))
+            held.append(try XCTUnwrap(queue.peek()))
+            queue.flush()
+        }
+        for (frame, pass) in zip(held, passes) {
+            XCTAssertTrue(frame.pixelBuffer === sample.pixelBuffer)
+            let metadata = try XCTUnwrap(frame.metadata)
+            XCTAssertEqual(metadata.loadID, pass.0)
+            XCTAssertEqual(metadata.seekGeneration, pass.1)
+            XCTAssertEqual(metadata.loopGeneration, pass.2)
+            XCTAssertEqual(metadata.path, .cacheQueue)
+            XCTAssertEqual(metadata.pts, sample.pts)
+        }
+    }
+
+    func testLatePresentationPreservesSelectedSamplePTSAndSource() throws {
+        let queue = FrameQueue(capacity: 4)
+        let generation = PlaybackGeneration(seek: 3, loop: 4)
+        let late = try frame(0.95).tagged(loadID: 2, generation: generation, path: .cacheQueue)
+        let current = try frame(1.0).tagged(loadID: 2, generation: generation, path: .queue)
+        let future = try frame(1.05).tagged(loadID: 2, generation: generation, path: .queue)
+        for frame in [late, current, future] { XCTAssertTrue(queue.enqueue(frame)) }
+
+        let selected = try XCTUnwrap(queue.dequeueUpTo(pts: 1.016))
+        XCTAssertTrue(selected.pixelBuffer === current.pixelBuffer)
+        let metadata = try XCTUnwrap(selected.metadata)
+        XCTAssertEqual(metadata.pts, 1.0)
+        XCTAssertEqual(metadata.path, .queue)
+        XCTAssertEqual(metadata.generation, generation)
+        XCTAssertEqual(queue.peek()?.metadata, future.metadata)
+    }
+
+    func testCacheDisplaySamplePairsNearestBufferWithItsOriginalPTS() throws {
+        let cache = BidirectionalFrameCache()
+        let before = try frame(2.0)
+        let after = try frame(2.03)
+        for frame in [before, after] {
+            cache.insert(CachedFrame(pixelBuffer: frame.pixelBuffer, pts: frame.pts))
+        }
+        let hit = try XCTUnwrap(cache.displaySample(nearPTS: 2.02, tolerance: 0.025))
+        XCTAssertTrue(hit.pixelBuffer === after.pixelBuffer)
+        XCTAssertEqual(hit.pts, after.pts)
+        XCTAssertNil(cache.displaySample(nearPTS: 2.02, tolerance: 0.005))
+    }
+
     func testSortedCacheRejectsDuplicatesAndEvictsFarthestFromPlayback() {
         let cache = BidirectionalFrameCache()
         cache.resize(byteBudget: 4 * 1024 * 1024)

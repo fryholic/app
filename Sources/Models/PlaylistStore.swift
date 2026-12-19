@@ -18,7 +18,7 @@ struct PlaylistStore {
         case unreadable
     }
 
-    private static let logger = Logger(subsystem: "VJDeck", category: "PlaylistStore")
+    private static let logger = Logger(subsystem: VJDeckStorage.profile, category: "PlaylistStore")
     private static let saveQueue = DispatchQueue(label: "com.bada.VJDeck.playlist-store")
     private static let saveStateLock = NSLock()
     private static var pendingSaves: [String: PendingSave] = [:]
@@ -38,7 +38,7 @@ struct PlaylistStore {
         let dir = testingDirectory
         #else
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let dir = appSupport.appendingPathComponent("VJDeck", isDirectory: true)
+        let dir = appSupport.appendingPathComponent(VJDeckStorage.profile, isDirectory: true)
         #endif
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("playlists.json")

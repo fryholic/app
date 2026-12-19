@@ -137,4 +137,113 @@ final class PCMAudioEngineTests: XCTestCase {
         player.setPlayableEnd(seconds: nil)
         XCTAssertTrue(player.renderOffline(frameCount: 128).allSatisfy { abs($0 - 0.25) < 0.001 })
     }
+
+    func testDeviceLatencyUsesHardwareRateAndSumsWithoutOverflow() {
+        func latency(_ frames: [UInt32], _ rate: Double) -> Double {
+            PCMAudioEngine.latencySeconds(frames: frames, deviceSampleRate: rate, fallbackSampleRate: 44_100)
+        }
+        XCTAssertEqual(latency([24, 16, 256, 32], 96_000), 328.0 / 96_000, accuracy: 1e-12)
+        XCTAssertEqual(latency([512], 48_000), 512.0 / 48_000, accuracy: 1e-12)
+        XCTAssertEqual(latency([5_332], 16_000), 0.33325, accuracy: 1e-12)
+        for rate in [0.0, -1.0, .nan, .infinity] {
+            XCTAssertEqual(latency([441], rate), 0.01, accuracy: 1e-12)
+        }
+        XCTAssertEqual(latency([.max, .max], 44_100), 2 * Double(UInt32.max) / 44_100, accuracy: 1e-9)
+    }
+
+    func testVideoTimeTracksVsyncAtDeckRateAndHoldsWhenCallbacksStall() {
+        let player = engine()
+        player.setMasterTempo(false)
+        player.setRate(1.5)
+        _ = player.renderOffline(frameCount: 512)
+        let first = player.videoTimeForTesting(offset: 0.001)
+        let next = player.videoTimeForTesting(offset: 0.001 + 1.0 / 60)
+        XCTAssertEqual(next - first, 1.5 / 60, accuracy: 1e-7)
+        let rendered = 512 * 1.5 / 44_100
+        XCTAssertEqual(player.currentTime, rendered, accuracy: 1e-9)
+        XCTAssertEqual(player.videoTimeForTesting(offset: 5), rendered + 1.5 * 0.05, accuracy: 1e-7)
+        XCTAssertEqual(player.videoTimeForTesting(offset: 5, callbackAge: 0.030), rendered, accuracy: 1e-9)
+        XCTAssertEqual(player.videoFrameTime(at: .nan), rendered, accuracy: 1e-9)
+        player.pause()
+        XCTAssertEqual(player.currentTime, rendered, accuracy: 1e-9)
+        XCTAssertEqual(player.videoTimeForTesting(offset: 1), rendered, accuracy: 1e-9)
+    }
+
+    func testVideoTimeResetsOnSeekScratchRateAndReverse() {
+        let player = engine()
+        player.seek(to: 1.0)
+        XCTAssertEqual(player.videoFrameTime(at: 1e10), 1, accuracy: 1e-9)
+        _ = player.renderOffline(frameCount: 512)
+        player.setRate(1.25)
+        XCTAssertEqual(player.videoTimeForTesting(offset: 0.04), player.currentTime, accuracy: 1e-9)
+        player.startScratch()
+        player.updateScratch(seconds: 0.3)
+        XCTAssertEqual(player.videoFrameTime(at: 1e10), 0.3, accuracy: 1e-9)
+        player.endScratch()
+        XCTAssertEqual(player.videoFrameTime(at: 1e10), 0.3, accuracy: 1e-9)
+        _ = player.renderOffline(frameCount: 512)
+        player.seek(to: 0.8)
+        XCTAssertEqual(player.videoTimeForTesting(offset: 0.05), 0.8, accuracy: 1e-9)
+        player.setRate(-1)
+        _ = player.renderOffline(frameCount: 512)
+        XCTAssertEqual(player.videoTimeForTesting(offset: 0.05), 0.8 - 512.0 / 44_100, accuracy: 1e-9)
+        player.setRate(1)
+        XCTAssertEqual(player.videoTimeForTesting(offset: 0.05), player.currentTime, accuracy: 1e-9)
+    }
+
+    func testVideoClockWrapsAndDropsAnchorWhenLoopChanges() {
+        let player = engine(sampleCount: 441, looping: true)
+        player.setMasterTempo(false)
+        _ = player.renderOffline(frameCount: 128)
+        XCTAssertEqual(player.videoTimeForTesting(offset: 0.021), 0.001, accuracy: 1e-7)
+        player.isLooping = false
+        XCTAssertEqual(player.videoTimeForTesting(offset: 0.021), 128 / 44_100.0, accuracy: 1e-9)
+        _ = player.renderOffline(frameCount: 128)
+        player.setPlayableEnd(seconds: 0.009)
+        XCTAssertEqual(player.videoTimeForTesting(offset: 0.021), 256 / 44_100.0, accuracy: 1e-9)
+    }
+
+    func testDeviceDelayFreezesUntilTheFirstAudibleSampleWithAndWithoutMasterTempo() {
+        for enabled in [false, true] {
+            let player = engine()
+            player.setMasterTempo(enabled)
+            player.setOutputLatencyForTesting(0.020)
+            player.setRate(1.25)
+            player.seek(to: 0.75)
+            _ = player.renderOffline(frameCount: 512)
+            XCTAssertEqual(player.videoTimeForTesting(offset: 0.010), 0.75, accuracy: 1e-9)
+            XCTAssertEqual(player.videoTimeForTesting(offset: 0.040), 0.775, accuracy: 1e-7)
+        }
+    }
+
+    func testMasterTempoPrimesAtCueAndFollowsAChangedRate() {
+        // A 4 ms Hann-windowed tone centred at 1 s. Measure the energy centre
+        // of the output rather than just checking the input read cursor.
+        var samples = [Float](repeating: 0, count: 88_200)
+        for i in -88...88 {
+            let envelope = 0.5 + 0.5 * cos(Double.pi * Double(i) / 88)
+            samples[44_100 + i] = Float(envelope * sin(2 * Double.pi * 1000 * Double(i) / 44_100))
+        }
+        for rate: Float in [1.0, 1.2] {
+            let player = PCMAudioEngine()
+            player.prepareOffline(samples: samples)
+            player.setMasterTempo(true)
+            player.setRate(rate)
+            player.seek(to: 0.99)
+            player.play()
+            var energy = 0.0, weighted = 0.0
+            for block in 0..<8 {
+                for (frame, value) in player.renderOffline(frameCount: 512).enumerated() {
+                    energy += Double(value * value)
+                    weighted += Double(value * value) * Double(block * 512 + frame)
+                }
+            }
+            XCTAssertGreaterThan(energy, 0)
+            XCTAssertEqual(weighted / energy, 441 / Double(rate), accuracy: 3)
+            let before = player.currentTime
+            player.setRate(rate == 1 ? 1.2 : 1)
+            _ = player.renderOffline(frameCount: 128)
+            XCTAssertEqual(player.currentTime - before, 128 * Double(rate) / 44_100, accuracy: 2 / 44_100.0)
+        }
+    }
 }

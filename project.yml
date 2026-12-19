@@ -29,6 +29,10 @@ targets:
     platform: macOS
     sources:
       - path: Sources
+        # This Intel build must never fetch or install official arm64 releases.
+        # Keep the upstream updater and swap tool in the unit tests only.
+        excludes:
+          - Services/AppUpdater.swift
       - path: Resources
       - path: Frameworks/FFmpeg/bin
         buildPhase: resources
@@ -49,7 +53,7 @@ targets:
     settings:
       base:
         INFOPLIST_FILE: Resources/Info.plist
-        PRODUCT_BUNDLE_IDENTIFIER: com.bada.VJDeck
+        PRODUCT_BUNDLE_IDENTIFIER: com.bada.VJDeckIntelOptimized181
         PRODUCT_NAME: VJDeck
         CODE_SIGN_ENTITLEMENTS: Resources/VJDeck.entitlements
         LD_RUNPATH_SEARCH_PATHS:
@@ -149,12 +153,6 @@ targets:
           set -euo pipefail
           "$SRCROOT/scripts/fetch-web-tools.sh" --verify-only
     dependencies:
-      - target: VJDeckUpdateSwap
-        embed: true
-        link: false
-        copy:
-          destination: wrapper
-          subpath: Contents/Helpers
       - framework: Frameworks/FFmpeg/lib/libavcodec.dylib
         embed: true
         codeSign: true
@@ -218,6 +216,7 @@ targets:
       - path: Sources/Views/PlaylistItemsTable.swift
       - path: Sources/Models/VideoItem.swift
       - path: Sources/Models/WebVideoDownload.swift
+      - path: Sources/Utilities/VJDeckStorage.swift
       - path: Sources/Utilities/AppNotifications.swift
       - path: Sources/Utilities/DeckWindowGeometry.swift
       - path: Sources/Utilities/TimeFormatter.swift
@@ -267,7 +266,7 @@ targets:
     settings:
       base:
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) VJDECK_TESTING"
-        PRODUCT_BUNDLE_IDENTIFIER: com.bada.VJDeckTests
+        PRODUCT_BUNDLE_IDENTIFIER: com.bada.VJDeckIntelOptimized181Tests
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_OBJC_BRIDGING_HEADER: Tests/VJDeckTests/BridgingHeader.h
         OTHER_LDFLAGS:

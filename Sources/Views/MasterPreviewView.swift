@@ -61,7 +61,7 @@ struct MasterPreviewView: NSViewRepresentable {
         private let invalidationLock = NSLock()
 
         private var frameInterval: Double = 1.0 / 60.0
-        private var throttle = DisplayLinkFrameThrottle()
+        private var throttle = MasterDisplayCadence()
         private let timingLock = NSLock()
 
         init(
@@ -80,13 +80,13 @@ struct MasterPreviewView: NSViewRepresentable {
         func start(view: MetalLayerView) {
             displayView = view
             metalLayer = view.metalLayer
-            let sessionID = renderer.activate()
+            let sessionID = renderer.activate(isOutput: !publishesSyphon)
             setActiveRendererSession(sessionID)
 
             let driver = AppDisplayLinkDriver(
                 label: "com.bada.VJDeck.master-preview-display-link"
-            ) { [weak self] in
-                self?.render()
+            ) { [weak self] target, period in
+                self?.render(target: target, period: period)
             }
             displayLink = driver
             if publishesSyphon,
@@ -151,22 +151,23 @@ struct MasterPreviewView: NSViewRepresentable {
             return sessionID
         }
 
-        private func render() {
+        private func render(target: CFTimeInterval, period: CFTimeInterval) {
             autoreleasepool {
                 guard let renderSessionID = activeRendererSession(),
                       let layer = metalLayer else { return }
 
-                let now = CFAbsoluteTimeGetCurrent()
-                guard shouldRender(at: now) else { return }
+                guard shouldRender(at: target, period: period) else { return }
 
                 let size = layer.drawableSize
                 guard size.width > 0, size.height > 0 else { return }
-                guard let drawable = layer.nextDrawable() else { return }
-
                 let snapshot = viewModel.renderSnapshot()
                 let transformTime = CACurrentMediaTime()
-                let mediaFrameA = snapshot.playerA?.copyMediaFrameSnapshot(at: transformTime)
-                let mediaFrameB = snapshot.playerB?.copyMediaFrameSnapshot(at: transformTime)
+                let mediaFrameA = snapshot.playerA?.copyMediaFrameSnapshot(at: transformTime, for: target)
+                let mediaFrameB = snapshot.playerB?.copyMediaFrameSnapshot(at: transformTime, for: target)
+                // The drawable already on screen stays visible until a valid
+                // sample is ready. A hidden deck never stalls the other one.
+                if snapshot.crossfade < 1 && mediaFrameA?.awaitingSeekFrame == true { return }
+                if snapshot.crossfade > 0 && mediaFrameB?.awaitingSeekFrame == true { return }
                 let syphonTexA = snapshot.playerA?.copySyphonInputTexture()
                 let syphonTexB = snapshot.playerB?.copySyphonInputTexture()
                 let renderStateA = syphonTexA == nil ? mediaFrameA?.renderState ?? .identity : .identity
@@ -191,10 +192,23 @@ struct MasterPreviewView: NSViewRepresentable {
                     transitionOrigin: snapshot.transitionOrigin,
                     blendMode: snapshot.blendMode,
                     opacity: snapshot.masterOpacity,
-                    toDrawable: drawable,
-                    viewSize: size
+                    targetTimestamp: target,
+                    period: period,
+                    metadataA: mediaFrameA?.metadata,
+                    metadataB: mediaFrameB?.metadata,
+                    deckRendererA: snapshot.playerA?.renderer,
+                    deckRendererB: snapshot.playerB?.renderer,
+                    viewSize: size,
+                    acquireDrawable: { [weak self] in
+                        guard self?.activeRendererSession() == renderSessionID else { return nil }
+                        guard let drawable = layer.nextDrawable() else {
+                            return nil
+                        }
+                        guard self?.activeRendererSession() == renderSessionID else { return nil }
+                        return drawable
+                    }
                 ) {
-                    if publishesSyphon {
+                    if publishesSyphon && syphonService.hasClients {
                         syphonService.publishFrame(texture: texture, commandBuffer: commandBuffer, flipped: true)
                     }
                     commandBuffer.commit()
@@ -202,11 +216,13 @@ struct MasterPreviewView: NSViewRepresentable {
             }
         }
 
-        private func shouldRender(at now: CFAbsoluteTime) -> Bool {
+        private func shouldRender(at target: CFTimeInterval, period: CFTimeInterval) -> Bool {
+            guard target.isFinite, target > 0 else { return false }
+            let origin = viewModel.displayOrigin(at: target)
             timingLock.lock()
             defer { timingLock.unlock() }
 
-            return throttle.shouldRender(at: now, interval: frameInterval)
+            return throttle.isDue(target: target, period: period, interval: frameInterval, origin: origin)
         }
     }
 }

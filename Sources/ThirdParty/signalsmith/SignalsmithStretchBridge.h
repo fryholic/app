@@ -15,6 +15,8 @@ void SignalsmithStretchReset(SignalsmithStretchRef ctx);
 
 int SignalsmithStretchInputLatency(SignalsmithStretchRef ctx);
 int SignalsmithStretchOutputLatency(SignalsmithStretchRef ctx);
+/// The history `SignalsmithStretchPrimeMono` wants: one block and one interval.
+int SignalsmithStretchSeekLength(SignalsmithStretchRef ctx);
 
 void SignalsmithStretchProcessMono(SignalsmithStretchRef ctx,
                                     const float *input, int inputSamples,
@@ -26,6 +28,15 @@ void SignalsmithStretchProcessMono(SignalsmithStretchRef ctx,
 /// the preceding samples are the pre-roll history.
 void SignalsmithStretchOutputSeekMono(SignalsmithStretchRef ctx,
                                        const float *input, int inputLength);
+
+/// Primes the stretcher from real audio so the next `process()` call
+/// returns steady output, without the transient `outputSeek` leaves where
+/// its first block lands. `input` holds `historyLength` samples ending
+/// `inputLatency` samples after the position output should start at, then
+/// `preRollLength` (`rate * outputLatency`) samples; the `outputLatency`
+/// frames those render are dropped.
+void SignalsmithStretchPrimeMono(SignalsmithStretchRef ctx, const float *input,
+                                 int historyLength, int preRollLength);
 
 #ifdef __cplusplus
 }

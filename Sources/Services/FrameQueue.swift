@@ -1,10 +1,51 @@
 import Foundation
 import CoreVideo
 
+/// Playback identity belongs to the selection of a sample. A cached pixel
+/// buffer can legitimately recur in another seek or pass through the loop.
+struct PlaybackGeneration: Equatable, Sendable {
+    var seek: UInt64 = 0
+    var loop: UInt64 = 0
+}
+
+struct MediaFrameMetadata: Equatable, Sendable {
+    enum Path: String, Sendable {
+        case first, seek, scrub, queue, reverse, cacheQueue, cache, recent, preview, fallback
+    }
+
+    enum Selection: String, Sendable {
+        case latest, queue, history
+    }
+
+    let pts: Double  // Original sample time in media seconds, independent of the playback clock.
+    let loadID: Int
+    let generation: PlaybackGeneration
+    let path: Path
+    var selection: Selection = .latest
+    // Available even while the decoder is still servicing a playing seek.
+    var playingSeekTime: Double?
+    var seekGeneration: UInt64 { generation.seek }
+    var loopGeneration: UInt64 { generation.loop }
+}
+
 /// A decoded video frame with its presentation timestamp.
 struct DecodedFrame {
     let pixelBuffer: CVPixelBuffer
     let pts: Double  // seconds
+    private(set) var metadata: MediaFrameMetadata?
+
+    func tagged(loadID: Int, generation: PlaybackGeneration, path: MediaFrameMetadata.Path) -> DecodedFrame {
+        var frame = self
+        frame.metadata = MediaFrameMetadata(pts: pts, loadID: loadID, generation: generation, path: path)
+        return frame
+    }
+
+    fileprivate func selected(from selection: MediaFrameMetadata.Selection) -> DecodedFrame {
+        var copy = self
+        copy.metadata?.selection = selection
+        return copy
+    }
+
     #if DEBUG
     let source: VideoFrameSource
     #endif
@@ -49,6 +90,12 @@ func framesToFitBudget(budgetMB: Int, width: Int, height: Int, bytesPerPixel: In
 /// Thread-safe ring buffer for decoded video frames.
 final class FrameQueue {
     private var buffer: [DecodedFrame?]
+    static let dueTolerance = 0.002
+    // A deck can consume a sample before publishing it, or several samples at
+    // once on a late tick. Keep three in the same critical section as removal.
+    // They never count against queue capacity or prevent EOF from draining.
+    private var history = [DecodedFrame?](repeating: nil, count: 3)
+    private var historyWrite = 0
     private var readIdx = 0
     private var writeIdx = 0
     private var _count = 0
@@ -66,6 +113,7 @@ final class FrameQueue {
         defer { lock.unlock() }
         capacity = max(4, newCap)
         buffer = [DecodedFrame?](repeating: nil, count: capacity)
+        resetHistory()
         readIdx = 0
         writeIdx = 0
         _count = 0
@@ -119,7 +167,9 @@ final class FrameQueue {
         while _count > 0 {
             guard let frame = buffer[readIdx] else { break }
 
-            if frame.pts <= pts + 0.002 {  // 2ms tolerance
+            if frame.pts <= pts + Self.dueTolerance {
+                history[historyWrite] = frame
+                historyWrite = (historyWrite + 1) % history.count
                 // This frame is ready — take it
                 buffer[readIdx] = nil
                 readIdx = (readIdx + 1) % capacity
@@ -127,7 +177,7 @@ final class FrameQueue {
                 best = frame
 
                 // If next frame is also ready, skip to it (drop late frames)
-                if _count > 0, let next = buffer[readIdx], next.pts <= pts + 0.002 {
+                if _count > 0, let next = buffer[readIdx], next.pts <= pts + Self.dueTolerance {
                     continue
                 }
                 break
@@ -138,6 +188,40 @@ final class FrameQueue {
         }
 
         return best
+    }
+
+    /// The newest matching sample due at this output's vsync, without
+    /// advancing the deck. Compare PTS even across the history/queue boundary:
+    /// a primed cache can overlap the decoder's first frames after a seek.
+    func peekUpTo(pts: Double, oldest: Double, before end: Double? = nil,
+                  loadID: Int, generation: PlaybackGeneration) -> DecodedFrame? {
+        guard pts.isFinite else { return nil }
+        let due = pts + Self.dueTolerance
+        lock.lock()
+        defer { lock.unlock() }
+
+        var best: DecodedFrame?
+        var selection = MediaFrameMetadata.Selection.history
+        func consider(_ sample: DecodedFrame?, from path: MediaFrameMetadata.Selection) {
+            guard let sample, sample.pts <= due, sample.pts >= oldest,
+                  sample.pts < (end ?? .infinity), sample.pts >= (best?.pts ?? -.infinity),
+                  let identity = sample.metadata, identity.loadID == loadID,
+                  identity.generation == generation else { return }
+            best = sample
+            selection = path
+        }
+        for offset in history.indices {
+            consider(history[(historyWrite + offset) % history.count], from: .history)
+        }
+        for offset in 0..<_count {
+            consider(buffer[(readIdx + offset) % capacity], from: .queue)
+        }
+        return best?.selected(from: selection)
+    }
+
+    private func resetHistory() {
+        for i in history.indices { history[i] = nil }
+        historyWrite = 0
     }
 
     /// Peek at the oldest frame without removing it.
@@ -154,6 +238,7 @@ final class FrameQueue {
         for i in 0..<capacity {
             buffer[i] = nil
         }
+        resetHistory()
         readIdx = 0
         writeIdx = 0
         _count = 0
@@ -489,10 +574,15 @@ final class BidirectionalFrameCache {
 
     /// Look up a cached frame and return a display-ready CVPixelBuffer.
     func pixelBuffer(nearPTS pts: Double, tolerance: Double = 0.034) -> CVPixelBuffer? {
+        displaySample(nearPTS: pts, tolerance: tolerance)?.pixelBuffer
+    }
+
+    func displaySample(nearPTS pts: Double, tolerance: Double = 0.034) -> (pixelBuffer: CVPixelBuffer, pts: Double)? {
         guard let cached = frame(nearPTS: pts, tolerance: tolerance) else { return nil }
-        return makeDisplayPixelBuffer(from: cached) { [self] width, height in
+        let pb = makeDisplayPixelBuffer(from: cached) { [self] width, height in
             ensurePool(width: width, height: height)
         }
+        return pb.map { ($0, cached.pts) }
     }
 
     /// Return cached frames in a PTS range as display-ready decoded frames.
@@ -569,6 +659,7 @@ final class BidirectionalFrameCache {
 
 #if DEBUG
 struct TimelinePreviewCacheHit {
+    let pts: Double
     let pixelBuffer: CVPixelBuffer
     let index: Int
     let count: Int
@@ -621,14 +712,19 @@ final class TimelinePreviewFrameCache {
                   ensurePool(width: width, height: height)
               }) else { return nil }
 
-        return TimelinePreviewCacheHit(pixelBuffer: pixelBuffer, index: hit.index, count: hit.count)
+        return TimelinePreviewCacheHit(pts: hit.frame.pts, pixelBuffer: pixelBuffer, index: hit.index, count: hit.count)
     }
     #else
     func pixelBuffer(nearPTS pts: Double, tolerance: Double) -> CVPixelBuffer? {
+        displaySample(nearPTS: pts, tolerance: tolerance)?.pixelBuffer
+    }
+
+    func displaySample(nearPTS pts: Double, tolerance: Double = 0.034) -> (pixelBuffer: CVPixelBuffer, pts: Double)? {
         guard let cached = frame(nearPTS: pts, tolerance: tolerance) else { return nil }
-        return makeDisplayPixelBuffer(from: cached) { [self] width, height in
+        let pb = makeDisplayPixelBuffer(from: cached) { [self] width, height in
             ensurePool(width: width, height: height)
         }
+        return pb.map { ($0, cached.pts) }
     }
     #endif
 

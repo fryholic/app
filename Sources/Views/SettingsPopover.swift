@@ -42,19 +42,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 }
 
 struct SettingsButton: View {
-    @ObservedObject private var updater = AppUpdater.shared
-
     var body: some View {
         DarkButton(icon: "gearshape") {
             SettingsWindowController.shared.showWindow()
-        }
-        .overlay(alignment: .topTrailing) {
-            if updater.availableVersion != nil {
-                Circle()
-                    .fill(.red)
-                    .frame(width: 7, height: 7)
-                    .offset(x: 2, y: -2)
-            }
         }
     }
 }
@@ -94,7 +84,6 @@ private enum SettingsSection: String, CaseIterable, Identifiable {
 
 struct SettingsView: View {
     @ObservedObject private var settings = AppSettings.shared
-    @ObservedObject private var updater = AppUpdater.shared
     @ObservedObject private var playlistViewModel = PlaylistViewModel.shared
     @State private var selectedSection: SettingsSection = .general
     @State private var selectedDeck: Int = 1
@@ -171,28 +160,6 @@ struct SettingsView: View {
             }
 
             Spacer()
-
-            if let version = updater.availableVersion {
-                Button {
-                    selectedSection = .general
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "arrow.down.circle.fill")
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(updater.readyVersion != nil ? "Update ready" : "Update available")
-                            Text("Version \(version)")
-                                .foregroundColor(.secondary)
-                        }
-                        Spacer()
-                    }
-                    .font(.caption)
-                    .foregroundColor(.cyan)
-                    .padding(10)
-                    .background(Color.cyan.opacity(0.08))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                }
-                .buttonStyle(.plain)
-            }
         }
         .padding(12)
         .frame(width: 170)
@@ -254,28 +221,8 @@ struct SettingsView: View {
                 }
             }
 
-            if let version = updater.availableVersion {
-                settingsCard("Software Update") {
-                    HStack {
-                        settingsRowText(
-                            "VJDeck \(version)",
-                            caption: updater.readyVersion != nil
-                                ? "Downloaded. Installs when you quit VJDeck."
-                                : updater.isDownloading ? "Downloading update…"
-                                : updater.updateMessage ?? "A new version is available."
-                        )
-                        Spacer()
-                        if updater.readyVersion != nil {
-                            Button("Skip This Version") { updater.skipPendingUpdate() }
-                                .controlSize(.small)
-                            Button("Restart to Update") { updater.restartToUpdate() }
-                                .controlSize(.small)
-                        } else {
-                            Button("Download") { updater.openDownloadPage() }
-                                .controlSize(.small)
-                        }
-                    }
-                }
+            settingsCard("Software Update") {
+                settingsRowText("VJDeck 1.8.1 · Intel", caption: "Automatic updates are disabled for this build.")
             }
         }
     }

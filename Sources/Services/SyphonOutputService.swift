@@ -11,8 +11,9 @@ final class SyphonOutputService {
     private static let allocLock = NSLock()
     private static var allocatedNumbers: Set<Int> = []
 
-    var isActive: Bool { syphonServer != nil }
-    var hasClients: Bool { syphonServer?.hasClients ?? false }
+    private var serverSnapshot: SyphonMetalServer? { serverLock.withLock { syphonServer } }
+    var isActive: Bool { serverSnapshot != nil }
+    var hasClients: Bool { serverSnapshot?.hasClients ?? false }
     private(set) var instanceNumber: Int = 0
 
     init(device: MTLDevice) {
@@ -74,10 +75,7 @@ final class SyphonOutputService {
     }
 
     func publishFrame(texture: MTLTexture, commandBuffer: MTLCommandBuffer, flipped: Bool = false) {
-        serverLock.lock()
-        let server = syphonServer
-        serverLock.unlock()
-        guard let server = server else { return }
+        guard let server = serverSnapshot else { return }
         let region = NSRect(x: 0, y: 0, width: texture.width, height: texture.height)
         server.publishFrameTexture(texture, on: commandBuffer, imageRegion: region, flipped: flipped)
     }

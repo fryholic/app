@@ -17,11 +17,26 @@ protocol VideoPlayerServiceDelegate: AnyObject {
     func playerDidUpdateTime(_ time: CMTime, loadID: Int)
     func playerDidChangeState(_ state: PlaybackState, loadID: Int)
     #if DEBUG
+    func playerDidOutputPixelBuffer(_ pixelBuffer: CVPixelBuffer, at time: CMTime, source: VideoFrameSource, metadata: MediaFrameMetadata)
     func playerDidOutputPixelBuffer(_ pixelBuffer: CVPixelBuffer, at time: CMTime, source: VideoFrameSource, loadID: Int)
     #else
+    func playerDidOutputPixelBuffer(_ pixelBuffer: CVPixelBuffer, at time: CMTime, metadata: MediaFrameMetadata)
     func playerDidOutputPixelBuffer(_ pixelBuffer: CVPixelBuffer, at time: CMTime, loadID: Int)
     #endif
     func playerDidExtractAudio(_ audioURL: URL, loadID: Int)
+}
+
+// Delegates that do not render video may consume only the clock and load ID.
+extension VideoPlayerServiceDelegate {
+    #if DEBUG
+    func playerDidOutputPixelBuffer(_ pixelBuffer: CVPixelBuffer, at time: CMTime, source: VideoFrameSource, metadata: MediaFrameMetadata) {
+        playerDidOutputPixelBuffer(pixelBuffer, at: time, source: source, loadID: metadata.loadID)
+    }
+    #else
+    func playerDidOutputPixelBuffer(_ pixelBuffer: CVPixelBuffer, at time: CMTime, metadata: MediaFrameMetadata) {
+        playerDidOutputPixelBuffer(pixelBuffer, at: time, loadID: metadata.loadID)
+    }
+    #endif
 }
 
 /// Unified media player — video uses FFmpeg/VideoToolbox while still images
@@ -37,6 +52,15 @@ final class VideoPlayerService: @unchecked Sendable {
         get { libPlayerLock.withLock { _libPlayer } }
         set { libPlayerLock.withLock { _libPlayer = newValue } }
     }
+
+    /// Take a strong reference without holding the installation lock during
+    /// the clock / frame lookup. Drop a result from a retired decoder.
+    func queuedFrame(for target: CFTimeInterval) -> FFmpegInProcessPlayer.QueuedFrameResult? {
+        guard let player = libPlayer else { return nil }
+        let selected = player.queuedFrame(for: target)
+        return libPlayer === player ? selected : nil
+    }
+
     private let staticMediaLock = NSLock()
     private var stillImagePixelBuffer: CVPixelBuffer?
     private var pdfDocument: PDFPageDecoder.Document?

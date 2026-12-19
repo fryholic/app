@@ -41,7 +41,43 @@ final class MasterMixerRenderer {
     private var transformedKeyB: StillImageCacheKey?
     private let renderLock = NSLock()
     private var nextRenderSessionID: UInt64 = 0
-    private var activeRenderSessionID: UInt64?
+    private var previewSession: UInt64?
+    private var outputSession: UInt64?
+
+    /// Queue and history can describe the same decoded sample. Only the
+    /// source identity is significant here, not how a viewer obtained it.
+    private struct Input: Equatable {
+        let pixel: ObjectIdentifier?
+        let owner: MediaRenderSourceID?
+        let pts: Double?
+        let load: Int?
+        let pass: PlaybackGeneration?
+        let still: Bool
+        let transform: MediaRenderTransform
+        let mode: MediaContentMode
+
+        init(_ buffer: CVPixelBuffer?, _ owner: MediaRenderSourceID?, _ info: MediaFrameMetadata?,
+             _ still: Bool, _ transform: MediaRenderTransform, _ mode: MediaContentMode) {
+            pixel = buffer.map { ObjectIdentifier($0) }
+            self.owner = owner
+            pts = info?.pts
+            load = info?.loadID
+            pass = info?.generation
+            self.still = still
+            self.transform = transform
+            self.mode = mode
+        }
+    }
+    private struct CompositeKey: Equatable {
+        let target, period: Double
+        let size: CGSize
+        let a, b: Input
+        let fader, direction, origin, opacity: Float
+        let mode: Int32
+    }
+    private var previousKey: CompositeKey?
+    private var previousWriter: UInt64?
+    private var composition: UInt64 = 0
 
     /// Composite output texture for Syphon publishing
     private var compositeTexture: MTLTexture?
@@ -119,19 +155,24 @@ final class MasterMixerRenderer {
         transitionOrigin: Float = 0.5,
         blendMode: Int32 = 0,
         opacity: Float = 1.0,
-        toDrawable drawable: CAMetalDrawable,
-        viewSize: CGSize
+        targetTimestamp: CFTimeInterval = 0,
+        period: CFTimeInterval = 0,
+        metadataA: MediaFrameMetadata? = nil,
+        metadataB: MediaFrameMetadata? = nil,
+        deckRendererA: MetalRenderer? = nil,
+        deckRendererB: MetalRenderer? = nil,
+        didCompose: ((UInt64, Bool) -> Void)? = nil,
+        toDrawable drawable: CAMetalDrawable? = nil,
+        viewSize: CGSize,
+        acquireDrawable: (() -> CAMetalDrawable?)? = nil
     ) -> (MTLCommandBuffer, MTLTexture)? {
         renderLock.lock()
-        defer { renderLock.unlock() }
+        var ownsLock = true
+        defer { if ownsLock { renderLock.unlock() } }
 
-        guard activeRenderSessionID == renderSessionID else { return nil }
+        guard previewSession == renderSessionID || outputSession == renderSessionID else { return nil }
 
         guard let commandBuffer = commandQueue.makeCommandBuffer() else { return nil }
-
-        // Use Syphon input texture directly, or convert pixel buffer to BGRA
-        let sourceA = syphonTextureA ?? bgraTexture(from: pixelBufferA, offscreen: &offscreenA, commandBuffer: commandBuffer) ?? blackTexture
-        let sourceB = syphonTextureB ?? bgraTexture(from: pixelBufferB, offscreen: &offscreenB, commandBuffer: commandBuffer) ?? blackTexture
 
         let outW = Int(viewSize.width)
         let outH = Int(viewSize.height)
@@ -139,6 +180,49 @@ final class MasterMixerRenderer {
         let outSize = CGSize(width: outW, height: outH)
 
         guard let composite = ensureTexture(&compositeTexture, width: outW, height: outH) else { return nil }
+
+        // Never bridge successive vsyncs, even if their source PTS match.
+        // Live Syphon textures can change in place without a source ID.
+        let canShare = previewSession != nil && outputSession != nil &&
+            targetTimestamp.isFinite && targetTimestamp > 0 && period.isFinite && period > 0 &&
+            syphonTextureA == nil && syphonTextureB == nil
+        let key: CompositeKey? = canShare ? CompositeKey(
+            target: targetTimestamp, period: period, size: outSize,
+            a: Input(pixelBufferA, sourceIDA, metadataA, isStillImageA, transformA, contentModeA),
+            b: Input(pixelBufferB, sourceIDB, metadataB, isStillImageB, transformB, contentModeB),
+            fader: crossfade, direction: transitionDirection, origin: transitionOrigin,
+            opacity: opacity, mode: blendMode
+        ) : nil
+        func present(shared: Bool) -> (MTLCommandBuffer, MTLTexture)? {
+            // Reserve read/write order while the composite is locked. A
+            // blocked drawable must not hold the other viewer's CPU lock.
+            commandBuffer.enqueue()
+            let serial = composition
+            ownsLock = false
+            renderLock.unlock()
+            guard let destination = drawable ?? acquireDrawable?() else {
+                // Never strand an enqueued buffer, even during window teardown.
+                commandBuffer.commit()
+                return nil
+            }
+            render(texture: composite, toDrawable: destination, commandBuffer: commandBuffer)
+            commandBuffer.present(destination)
+            didCompose?(serial, shared)
+            return (commandBuffer, composite)
+        }
+
+        if let key, previousKey == key, previousWriter != renderSessionID {
+            return present(shared: true)
+        }
+        previousKey = nil
+        // These endpoints use only one source below. Keep the inactive deck
+        // playing, but avoid binding and converting its decoder surfaces.
+        let useA = opacity > 0 && !(opacity >= 1 && crossfade >= 1)
+        let useB = opacity > 0 && !(opacity >= 1 && crossfade <= 0)
+        let sourceA = useA ? (syphonTextureA ?? bgraTexture(from: pixelBufferA, deck: deckRendererA, offscreen: &offscreenA,
+                                                          commandBuffer: commandBuffer) ?? blackTexture) : blackTexture
+        let sourceB = useB ? (syphonTextureB ?? bgraTexture(from: pixelBufferB, deck: deckRendererB, offscreen: &offscreenB,
+                                                          commandBuffer: commandBuffer) ?? blackTexture) : blackTexture
 
         if !isStillImageA {
             transformedA = nil
@@ -236,19 +320,22 @@ final class MasterMixerRenderer {
                   transitionOrigin: transitionOrigin, blendMode: blendMode, opacity: opacity)
         }
 
-        render(texture: composite, toDrawable: drawable, commandBuffer: commandBuffer)
-        commandBuffer.present(drawable)
-        return (commandBuffer, composite)
+        composition &+= 1
+        previousWriter = renderSessionID
+        previousKey = key
+        return present(shared: false)
     }
 
     /// Starts a new display-link session. The ID prevents callbacks left over
     /// from an older view lifecycle from rendering into this renderer.
-    func activate() -> UInt64 {
+    func activate(isOutput: Bool = false) -> UInt64 {
         renderLock.lock()
         defer { renderLock.unlock() }
 
         nextRenderSessionID &+= 1
-        activeRenderSessionID = nextRenderSessionID
+        if isOutput { outputSession = nextRenderSessionID }
+        else { previewSession = nextRenderSessionID }
+        previousKey = nil
         clearStillImageResourcesLocked()
         return nextRenderSessionID
     }
@@ -259,8 +346,10 @@ final class MasterMixerRenderer {
         renderLock.lock()
         defer { renderLock.unlock() }
 
-        guard activeRenderSessionID == renderSessionID else { return }
-        activeRenderSessionID = nil
+        if previewSession == renderSessionID { previewSession = nil }
+        else if outputSession == renderSessionID { outputSession = nil }
+        else { return }
+        previousKey = nil
         clearStillImageResourcesLocked()
     }
 
@@ -435,6 +524,7 @@ final class MasterMixerRenderer {
     /// Convert CVPixelBuffer to BGRA MTLTexture, handling NV12 conversion if needed.
     private func bgraTexture(
         from pixelBuffer: CVPixelBuffer?,
+        deck: MetalRenderer?,
         offscreen: inout MTLTexture?,
         commandBuffer: MTLCommandBuffer
     ) -> MTLTexture? {
@@ -445,22 +535,11 @@ final class MasterMixerRenderer {
             let w = CVPixelBufferGetWidth(pixelBuffer)
             let h = CVPixelBufferGetHeight(pixelBuffer)
 
-            let fmt = CVPixelBufferGetPixelFormatType(pixelBuffer)
-            let isTenBit = fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-                || fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
-            let yPixelFmt: MTLPixelFormat = isTenBit ? .r16Unorm : .r8Unorm
-            let uvPixelFmt: MTLPixelFormat = isTenBit ? .rg16Unorm : .rg8Unorm
-
-            var yRef: CVMetalTexture?
-            let yStatus = CVMetalTextureCacheCreateTextureFromImage(
-                nil, cache, pixelBuffer, nil, yPixelFmt, w, h, 0, &yRef
-            )
-            var uvRef: CVMetalTexture?
-            let uvStatus = CVMetalTextureCacheCreateTextureFromImage(
-                nil, cache, pixelBuffer, nil, uvPixelFmt, w / 2, h / 2, 1, &uvRef
-            )
-            guard yStatus == kCVReturnSuccess, let yR = yRef, let yTex = CVMetalTextureGetTexture(yR),
-                  uvStatus == kCVReturnSuccess, let uvR = uvRef, let uvTex = CVMetalTextureGetTexture(uvR) else { return nil }
+            let shared = deck?.device.registryID == device.registryID
+                ? deck?.texturesNV12(from: pixelBuffer) : nil
+            guard let planes = shared ?? MetalRenderer.mapPlanes(pixelBuffer, cache: cache) else { return nil }
+            let (yTex, uvTex, resources) = planes
+            resources.retainUntilCompleted(commandBuffer)
 
             // Create/reuse offscreen at video resolution
             if offscreen == nil || offscreen!.width != w || offscreen!.height != h {
@@ -492,6 +571,9 @@ final class MasterMixerRenderer {
                 nil, cache, pixelBuffer, nil, .bgra8Unorm, w, h, 0, &cvTex
             )
             guard status == kCVReturnSuccess, let ref = cvTex else { return nil }
+            commandBuffer.addCompletedHandler { _ in
+                withExtendedLifetime((pixelBuffer, ref)) {}
+            }
             return CVMetalTextureGetTexture(ref)
         }
     }

@@ -67,8 +67,43 @@ final class PlayerViewModel: ObservableObject {
 
     struct MediaFrameSnapshot {
         let pixelBuffer: CVPixelBuffer?
+        let metadata: MediaFrameMetadata?
+        let requestedMediaTime: Double
+        let awaitingSeekFrame: Bool
+
+        // A scrub cache hit can be a later sample than the first exact
+        // decoded frame. Don't present it early and then step backwards.
+        static func isAheadOfPlayback(_ frame: MediaFrameMetadata, time: Double) -> Bool {
+            let deadline = time >= 0 ? time : (frame.playingSeekTime ?? -1)
+            guard frame.selection == .latest, deadline >= 0,
+                  frame.pts > deadline + FrameQueue.dueTolerance else { return false }
+            switch frame.path {
+            case .cache, .recent, .preview, .fallback, .scrub, .seek: return true
+            default: return false
+            }
+        }
         let renderState: MediaRenderState
         let sourceID: MediaRenderSourceID?
+    }
+
+    struct MasterSeekFallback {
+        private var gap: (loadID: Int, generation: PlaybackGeneration, target: CFTimeInterval)?
+
+        mutating func shouldHold(_ frame: MediaFrameMetadata?, loadID: Int, generation: PlaybackGeneration,
+                                 forwardPlayback: Bool, time: Double, target: CFTimeInterval) -> Bool {
+            // Paused scrubbing stays approximate, including a hit from the last playing seek.
+            guard forwardPlayback, let frame, frame.loadID == loadID else { return false }
+            if frame.generation == generation {
+                return MediaFrameSnapshot.isAheadOfPlayback(frame, time: time)
+            }
+            // Keep the current drawable for one presentation target across a seek/loop.
+            // A missing first sample must not indefinitely stall the other deck.
+            if let gap, gap.loadID == loadID, gap.generation == generation {
+                return gap.target == target
+            }
+            gap = (loadID, generation, target)
+            return true
+        }
     }
 
     private struct RenderState {
@@ -170,6 +205,12 @@ final class PlayerViewModel: ObservableObject {
     /// render threads.
     nonisolated(unsafe) private var expectedCallbackLoadID: Int?
     private let expectedCallbackLock = NSLock()
+    // Guarded by expectedCallbackLock. Only one main-actor task is needed
+    // while the display link keeps running through a busy main thread.
+    nonisolated(unsafe) private var pendingVideoTime: Double?
+    nonisolated(unsafe) private var videoTimeQueued = false
+    nonisolated(unsafe) private var videoTimeRevision: UInt64 = 0
+    nonisolated(unsafe) private var playbackStateRevision: UInt64 = 0
     private let webVideoDownloadService: WebVideoDownloadService
 
     // Syphon input
@@ -191,6 +232,8 @@ final class PlayerViewModel: ObservableObject {
 
     // Current pixel buffer for rendering - accessed from display link thread
     nonisolated(unsafe) private var latestPixelBuffer: CVPixelBuffer?
+    nonisolated(unsafe) private var latestFrameMetadata: MediaFrameMetadata?
+    nonisolated(unsafe) private var masterSeekFallback = MasterSeekFallback() // renderStateLock
     #if DEBUG
     nonisolated(unsafe) private var latestDebugFrameSourceText = ""
     private let debugFrameSourceLock = NSLock()
@@ -311,7 +354,30 @@ final class PlayerViewModel: ObservableObject {
     nonisolated private func setExpectedCallbackLoadID(_ loadID: Int?) {
         expectedCallbackLock.lock()
         expectedCallbackLoadID = loadID
+        pendingVideoTime = nil
+        videoTimeRevision &+= 1
         expectedCallbackLock.unlock()
+    }
+
+    // A scheduled task stays scheduled across a seek or replacement: it
+    // can apply a fresh timestamp but must never replay the discarded one.
+    private func finishVideoTimeUpdates(keepLast: Bool) {
+        let last = expectedCallbackLock.withLock {
+            let seconds = pendingVideoTime
+            pendingVideoTime = nil
+            videoTimeRevision &+= 1
+            return seconds
+        }
+        if keepLast, let last { playbackClock.advance(to: last) }
+    }
+
+    private func applyPendingVideoTime() {
+        let latest = expectedCallbackLock.withLock {
+            videoTimeQueued = false
+            defer { pendingVideoTime = nil }
+            return pendingVideoTime
+        }
+        if let latest { playbackClock.advance(to: latest) }
     }
 
     nonisolated private func acceptsCallback(loadID: Int) -> Bool {
@@ -342,12 +408,13 @@ final class PlayerViewModel: ObservableObject {
         update(&renderState)
     }
 
-    nonisolated private func storeOutputPixelBuffer(_ pixelBuffer: CVPixelBuffer, at time: CMTime, loadID: Int) -> Bool {
+    nonisolated private func storeOutputPixelBuffer(_ pixelBuffer: CVPixelBuffer, at time: CMTime, loadID: Int, metadata: MediaFrameMetadata? = nil) -> Bool {
         return withAcceptedCallback(loadID: loadID, {
             // Keep the frame and the state describing it under one lock so a
             // renderer cannot combine values from different media loads.
             renderStateLock.lock()
             latestPixelBuffer = pixelBuffer
+            latestFrameMetadata = metadata
             if renderState.isStillImage {
                 renderState.stillImageRevision &+= 1
             }
@@ -392,15 +459,48 @@ final class PlayerViewModel: ObservableObject {
         )
     }
 
-    /// Atomically captures the current frame and every still-image value needed
-    /// to render it. Master Output uses the same snapshot as the deck preview.
+    /// Only Master passes a presentation target. Deck publication remains
+    /// the sole consumer of the decode queue, including during a pause.
     nonisolated func copyMediaFrameSnapshot(
-        at time: CFTimeInterval = CACurrentMediaTime()
+        at time: CFTimeInterval = CACurrentMediaTime(), for target: CFTimeInterval? = nil
     ) -> MediaFrameSnapshot {
+        // Never lock renderState while reading the clock or decode queue.
+        let query = target.flatMap { playerService.queuedFrame(for: $0) }
+        let expected = target == nil ? nil : expectedLoadID()
         renderStateLock.lock()
         defer { renderStateLock.unlock() }
+        var pixel = latestPixelBuffer
+        var info = latestFrameMetadata
+        var mediaTime = -1.0
+        var awaitingSeekFrame = false
+        if let target, !renderState.isStillImage {
+            if let query, query.loadID == renderState.loadID, query.loadID == expected {
+                let identity = PlaybackGeneration(seek: query.seek, loop: query.loop)
+                mediaTime = query.mediaTime
+                if query.playing, pixel != nil, let frame = query.frame, let tag = frame.metadata,
+                   tag.loadID == query.loadID, tag.generation == identity {
+                    pixel = frame.pixelBuffer
+                    info = tag
+                } else {
+                    awaitingSeekFrame = masterSeekFallback.shouldHold(
+                        info, loadID: query.loadID, generation: identity,
+                        forwardPlayback: query.forwardPlayback, time: mediaTime, target: target)
+                    if info?.generation != identity || info?.loadID != query.loadID {
+                        // Never feed the compositor pixels from an earlier pass.
+                        pixel = nil
+                        info = nil
+                    }
+                }
+            } else if info != nil && (info?.loadID != expected || info?.loadID != renderState.loadID || query != nil) {
+                pixel = nil
+                info = nil
+            }
+        }
         return MediaFrameSnapshot(
-            pixelBuffer: latestPixelBuffer,
+            pixelBuffer: pixel,
+            metadata: info,
+            requestedMediaTime: mediaTime,
+            awaitingSeekFrame: awaitingSeekFrame,
             renderState: MediaRenderState(
                 transform: MediaRenderTransform(
                     rotationRadians: resolvedStillImageRotation(for: renderState, at: time),
@@ -863,6 +963,11 @@ final class PlayerViewModel: ObservableObject {
     }
 
     private func syncPlaybackStateFromService() {
+        // Pause drains the link. Keep its final position now so the old
+        // task cannot move the playhead after a subsequent jog or cue.
+        if playerService.state == .paused || playerService.state == .stopped {
+            finishVideoTimeUpdates(keepLast: true)
+        }
         playbackState = playerService.state
     }
 
@@ -1117,7 +1222,9 @@ final class PlayerViewModel: ObservableObject {
         // Clear pixel buffer first to prevent render-after-cleanup
         renderStateLock.lock()
         latestPixelBuffer = nil
+        latestFrameMetadata = nil
         renderStateLock.unlock()
+        renderer?.releaseMapping()
         renderer?.releaseStillImageResources()
 
         // Defer service teardown until the in-flight load task exits so libav C
@@ -1336,6 +1443,7 @@ final class PlayerViewModel: ObservableObject {
 
     private func updateVisiblePosition(toNormalized position: Double) {
         guard durationSeconds > 0 else { return }
+        finishVideoTimeUpdates(keepLast: false)
         playbackClock.jump(to: position * durationSeconds)
         updateRenderState { $0.normalizedPosition = position }
     }
@@ -1428,6 +1536,7 @@ final class PlayerViewModel: ObservableObject {
         cuePoint = 0.0
         updateRenderState { state in
             latestPixelBuffer = nil
+            latestFrameMetadata = nil
             state.normalizedPosition = 0
             state.duration = 0
             state.markers = []
@@ -1445,6 +1554,7 @@ final class PlayerViewModel: ObservableObject {
             state.stillImageZoomScale = 1
             state.stillImageIsMirrored = false
         }
+        renderer?.releaseMapping()
         renderer?.releaseStillImageResources()
         isCueHeld = false
         cuePlayLocked = false
@@ -1714,6 +1824,8 @@ final class PlayerViewModel: ObservableObject {
     }
 
     nonisolated func renderToLayer(_ layer: CAMetalLayer) {
+        // Keep the server discoverable, and sample client demand every tick.
+        let output = syphonService.flatMap { $0.hasClients ? $0 : nil }
         // Syphon input — texture directly from client, no pixel buffer conversion
         syphonInputLock.lock()
         let inputClient = hasSyphonInput ? syphonInputClient : nil
@@ -1722,15 +1834,15 @@ final class PlayerViewModel: ObservableObject {
             guard let renderer = renderer else { return }
             let size = layer.drawableSize
             guard size.width > 0, size.height > 0 else { return }
+            let incoming = inputClient.newFrameImage()
             guard let drawable = layer.nextDrawable() else { return }
-
-            guard let texture = inputClient.newFrameImage() else {
+            guard let texture = incoming else {
                 renderer.clearDrawable(drawable)
                 return
             }
 
             if let cb = renderer.renderAndGetCommandBuffer(texture: texture, toDrawable: drawable, viewSize: size, flipped: true) {
-                syphonService?.publishFrame(texture: texture, commandBuffer: cb)
+                output?.publishFrame(texture: texture, commandBuffer: cb)
                 cb.commit()
             }
             return
@@ -1749,40 +1861,53 @@ final class PlayerViewModel: ObservableObject {
         }
         let size = layer.drawableSize
         guard size.width > 0, size.height > 0 else { return }
-        guard let drawable = layer.nextDrawable() else { return }
 
         guard let pixelBuffer = pixelBuffer else {
-            renderer.clearDrawable(drawable)
+            if let drawable = layer.nextDrawable() { renderer.clearDrawable(drawable) }
             return
         }
 
         // NV12 path (VideoToolbox HW decoded) — render YUV→BGRA offscreen for Syphon
         if MetalRenderer.isNV12(pixelBuffer),
            let textures = renderer.texturesNV12(from: pixelBuffer) {
+            guard let output else {
+                guard let drawable = layer.nextDrawable(),
+                      let commands = renderer.renderYUV(yTexture: textures.y, uvTexture: textures.uv,
+                                                        toDrawable: drawable, viewSize: size) else { return }
+                textures.resources.retainUntilCompleted(commands)
+                commands.commit()
+                return
+            }
+            // The drawable expression runs after the offscreen conversion pass.
             if let (commandBuffer, bgraTexture) = renderer.renderYUVAndGetTexture(
-                yTexture: textures.y, uvTexture: textures.uv, toDrawable: drawable, viewSize: size
+                yTexture: textures.y, uvTexture: textures.uv, toDrawable: layer.nextDrawable(), viewSize: size
             ) {
-                syphonService?.publishFrame(texture: bgraTexture, commandBuffer: commandBuffer, flipped: true)
+                textures.resources.retainUntilCompleted(commandBuffer)
+                output.publishFrame(texture: bgraTexture, commandBuffer: commandBuffer, flipped: true)
                 commandBuffer.commit()
             }
             return
         }
 
         // BGRA path (AVPlayer, swscale)
-        guard let texture = renderer.texture(from: pixelBuffer) else { return }
+        guard let (texture, resources) = renderer.bgraTexture(from: pixelBuffer) else { return }
 
+        // A still may fall back to the normal BGRA path. Request at most one
+        // drawable, only once all offscreen work has been encoded.
+        lazy var previewDrawable = layer.nextDrawable()
         let mediaRenderState = mediaFrame.renderState
         if mediaRenderState.isStillImage,
            let sourceID = mediaFrame.sourceID,
            let (commandBuffer, transformedTexture) = renderer.renderStillImageAndGetTexture(
                texture: texture,
-               toDrawable: drawable,
+               acquireDrawable: { previewDrawable },
                viewSize: size,
                transform: mediaRenderState.transform,
                sourceID: sourceID,
                contentMode: mediaRenderState.contentMode
            ) {
-            syphonService?.publishFrame(
+            resources.retainUntilCompleted(commandBuffer)
+            output?.publishFrame(
                 texture: transformedTexture,
                 commandBuffer: commandBuffer,
                 flipped: true
@@ -1791,11 +1916,13 @@ final class PlayerViewModel: ObservableObject {
             return
         }
 
+        guard let drawable = previewDrawable else { return }
         if let commandBuffer = renderer.renderAndGetCommandBuffer(texture: texture, toDrawable: drawable, viewSize: size) {
-            syphonService?.publishFrame(texture: texture, commandBuffer: commandBuffer, flipped: true)
+            resources.retainUntilCompleted(commandBuffer)
+            output?.publishFrame(texture: texture, commandBuffer: commandBuffer, flipped: true)
             commandBuffer.commit()
         } else {
-            renderer.render(texture: texture, toDrawable: drawable, viewSize: size)
+            renderer.render(texture: texture, toDrawable: drawable, viewSize: size, retaining: resources)
         }
     }
 }
@@ -1841,31 +1968,61 @@ extension PlayerViewModel: VideoPlayerServiceDelegate {
     }
 
     nonisolated func playerDidUpdateTime(_ time: CMTime, loadID: Int) {
-        guard acceptsCallback(loadID: loadID) else { return }
-        // Fallback for video-only (no audio engine)
-        guard playerService.audioCurrentTime == nil else { return }
+        // Avoid holding the callback lock while querying the audio engine.
+        // A seek or replacement during that read cancels this callback.
+        let revision: UInt64? = expectedCallbackLock.withLock {
+            expectedCallbackLoadID == loadID ? videoTimeRevision : nil
+        }
+        guard let revision, playerService.audioCurrentTime == nil else { return }
+        let seconds = CMTimeGetSeconds(time)
+        guard seconds.isFinite else { return }
+        let schedule = expectedCallbackLock.withLock {
+            guard expectedCallbackLoadID == loadID, videoTimeRevision == revision else { return false }
+            pendingVideoTime = seconds
+            guard !videoTimeQueued else { return false }
+            videoTimeQueued = true
+            return true
+        }
+        guard schedule else { return }
         Task { @MainActor [weak self] in
-            guard let self, self.acceptsCallback(loadID: loadID) else { return }
-            self.playbackClock.advance(to: CMTimeGetSeconds(time))
+            self?.applyPendingVideoTime()
         }
     }
 
     nonisolated func playerDidChangeState(_ state: PlaybackState, loadID: Int) {
-        guard acceptsCallback(loadID: loadID) else { return }
-        Task { @MainActor in
-            guard self.acceptsCallback(loadID: loadID),
-                  self.isVideoLoaded,
-                  !self.isStillImage else { return }
+        // A delayed .playing task must not undo a pause or stop that has
+        // already been handled while the main thread was busy.
+        let revision: UInt64? = expectedCallbackLock.withLock {
+            guard expectedCallbackLoadID == loadID else { return nil }
+            playbackStateRevision &+= 1
+            return playbackStateRevision
+        }
+        guard let revision else { return }
+        Task { @MainActor [weak self] in
+            guard let self, self.isVideoLoaded, !self.isStillImage else { return }
+            let current = self.expectedCallbackLock.withLock {
+                self.expectedCallbackLoadID == loadID && self.playbackStateRevision == revision
+            }
+            guard current else { return }
             self.playbackState = state
         }
     }
 
     #if DEBUG
+    nonisolated func playerDidOutputPixelBuffer(_ pixelBuffer: CVPixelBuffer, at time: CMTime, source: VideoFrameSource, metadata: MediaFrameMetadata) {
+        guard storeOutputPixelBuffer(pixelBuffer, at: time, loadID: metadata.loadID, metadata: metadata) else { return }
+        updateDebugFrameSource(source, loadID: metadata.loadID)
+    }
+
     nonisolated func playerDidOutputPixelBuffer(_ pixelBuffer: CVPixelBuffer, at time: CMTime, source: VideoFrameSource, loadID: Int) {
         guard storeOutputPixelBuffer(pixelBuffer, at: time, loadID: loadID) else { return }
         updateDebugFrameSource(source, loadID: loadID)
     }
     #else
+    nonisolated func playerDidOutputPixelBuffer(_ pixelBuffer: CVPixelBuffer, at time: CMTime, metadata: MediaFrameMetadata) {
+        _ = storeOutputPixelBuffer(pixelBuffer, at: time, loadID: metadata.loadID, metadata: metadata)
+    }
+
     nonisolated func playerDidOutputPixelBuffer(_ pixelBuffer: CVPixelBuffer, at time: CMTime, loadID: Int) {
         _ = storeOutputPixelBuffer(pixelBuffer, at: time, loadID: loadID)
     }

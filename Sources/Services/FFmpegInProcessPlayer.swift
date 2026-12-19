@@ -6,6 +6,72 @@ import AVFoundation
 import Accelerate
 import AppKit
 
+/// Stabilize only the timing of Master sample selection. Each deck owns an
+/// independent instance. Target timestamps are in the host clock's seconds.
+struct MasterAudioClock {
+    private struct Reading {
+        let target: Double
+        let time: Double
+        let advancing: Bool
+    }
+
+    private struct Epoch: Equatable {
+        let pass: PlaybackGeneration
+        let position: UInt64
+        let revision: UInt64
+        let rate: Double
+    }
+
+    private var epoch: Epoch?
+    private var newest: Reading?
+    private var recent: [Reading] = []
+    private static let continuity = 0.050 // one refresh even at 24 Hz
+    private static let tolerance = 0.001 // absolute error in media seconds
+
+    mutating func reset() {
+        epoch = nil
+        newest = nil
+        recent.removeAll(keepingCapacity: true)
+    }
+
+    mutating func resolve(target: Double, clock: PCMAudioEngine.VideoFrameClock,
+                          pass: PlaybackGeneration) -> Double? {
+        guard target.isFinite, target > 0, clock.time.isFinite, clock.rate.isFinite, clock.rate > 0 else {
+            reset()
+            return nil
+        }
+        let key = Epoch(pass: pass, position: clock.generation, revision: clock.revision, rate: clock.rate)
+        if key != epoch {
+            reset()
+            epoch = key
+        }
+        var time = clock.time
+        if let last = newest {
+            let elapsed = target - last.target
+            // Different screens may interleave requests. A late request cannot
+            // rewind the reference used for the next forward prediction.
+            guard elapsed >= -Self.continuity else { return nil }
+            if elapsed <= 0 {
+                if let match = recent.last(where: { $0.target == target }) {
+                    return match.time
+                }
+            } else if elapsed > Self.continuity {
+                recent.removeAll(keepingCapacity: true)
+            } else if last.advancing && clock.advancing {
+                let predicted = last.time + elapsed * clock.rate
+                // Compare against the *absolute* measured time on every step.
+                // Drift cannot accumulate into an unbounded A/V offset.
+                if abs(predicted - time) <= Self.tolerance { time = predicted }
+            }
+        }
+        let reading = Reading(target: target, time: time, advancing: clock.advancing)
+        if target > (newest?.target ?? -.infinity) { newest = reading }
+        if recent.count == 8 { recent.removeFirst() }
+        recent.append(reading)
+        return time
+    }
+}
+
 /// In-process video player using libavcodec directly.
 /// Replaces FFmpegPipePlayer — no subprocess, instant seek, frame-accurate PTS.
 final class FFmpegInProcessPlayer: @unchecked Sendable {
@@ -22,13 +88,26 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
     private var displayLinkGeneration: UInt64 = 0
     private var preferredDisplayID: CGDirectDisplayID?
     private let displayLinkLock = NSLock()
+    private var masterAudioClock = MasterAudioClock() // protected by displayLinkLock
     private(set) var pcmAudio: PCMAudioEngine?
 
-    private(set) var state: PlaybackState = .idle {
-        didSet { delegate?.playerDidChangeState(state, loadID: loadID) }
+    private var _state: PlaybackState = .idle
+    private(set) var state: PlaybackState {
+        get { stateLock.withLock { _state } }
+        set {
+            stateLock.withLock {
+                _state = newValue
+                pendingEndStop = nil
+            }
+            delegate?.playerDidChangeState(newValue, loadID: loadID)
+        }
     }
     private(set) var duration: CMTime = .zero
-    private(set) var currentTime: CMTime = .zero
+    private var _currentTime: CMTime = .zero
+    private(set) var currentTime: CMTime {
+        get { stateLock.withLock { _currentTime } }
+        set { stateLock.withLock { _currentTime = newValue } }
+    }
     private(set) var videoItem: VideoItem?
 
     private var _isLooping: Bool = true
@@ -79,6 +158,8 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
     var audioURLForTesting: URL? { audioURL }
     private var workerThreadStartsForTesting = 0
     var workerThreadStartCountForTesting: Int { stateLock.withLock { workerThreadStartsForTesting } }
+    var endStopCountForTesting: UInt64 { stateLock.withLock { endStopSerial } }
+    var isDecodeThreadActiveForTesting: Bool { isDecodeThreadActive }
     #endif
     private let scrubRefinementQueue = DispatchQueue(label: "com.bada.VJDeck.scrub-refinement", qos: .userInitiated)
 
@@ -122,6 +203,13 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
     private let stateLock = NSLock()
     // Serializes EOF resets with the clock/audio update that begins a playing seek.
     private let playbackSeekLock = NSLock()
+    // Finish publishing an older deck tick before changing its clock. Never
+    // hold this lock while waiting for a driver or decoder thread to stop.
+    private let presentationLock = NSLock()
+    // A queued stop runs on main; teardown may be running on a load worker.
+    private let endActionLock = NSLock()
+    private var pendingEndStop: UInt64? // protected by stateLock
+    private var endStopSerial: UInt64 = 0
 
     /// Serializes decode thread start/stop so each thread generation is joined once.
     private let decodeLifecycleLock = NSLock()
@@ -145,8 +233,25 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
     private var _pausedTime: CFTimeInterval = 0
     private var _seekOffset: Double = 0
     private var _isSeekPreviewing = false
+    private var _isScratching = false
     private var _pendingDecodeSeekTarget: Double?
     private var _decodeSeekGeneration: UInt64 = 0
+    // Independent of worker cancellation: a single user seek can invalidate a
+    // preview, show a cached sample, then request a decoder seek.
+    private var _playbackGeneration = PlaybackGeneration()
+    private var playbackGeneration: PlaybackGeneration { stateLock.withLock { _playbackGeneration } }
+
+    private func advanceSeekGeneration() {
+        stateLock.withLock {
+            _playbackGeneration.seek &+= 1
+            pendingEndStop = nil
+        }
+    }
+
+    private func sampleMetadata(_ pts: Double, _ path: MediaFrameMetadata.Path) -> MediaFrameMetadata {
+        MediaFrameMetadata(pts: pts, loadID: loadID, generation: playbackGeneration, path: path)
+    }
+
     private var _firstFrameDecodeGeneration: UInt64 = 0
     private var _scrubRefinementGeneration: UInt64 = 0
     private var preparedScrubPlayback: PreparedScrubPlayback?  // protected by stateLock
@@ -274,9 +379,13 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
     }
 
     func cleanup() {
-        stateLock.lock()
-        _isTearingDown = true
-        stateLock.unlock()
+        endActionLock.withLock {
+            stateLock.withLock {
+                _isTearingDown = true
+                _isScratching = false
+                pendingEndStop = nil
+            }
+        }
         cancelScrubRefinement()
         cancelKeyframeIndexing()
         invalidatePendingFirstFrameDecode()
@@ -484,11 +593,14 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
 
                 if let pb = firstFrameToPixelBuffer(frame),
                    isFirstFrameDecodeCurrent(generation) {
+                    let raw = frame.pointee.pts != Self.noPTS ? frame.pointee.pts : frame.pointee.best_effort_timestamp
+                    let pts = Self.correctedTimestamp(Double(raw) * av_q2d(context.timeBase) - timelineStartSeconds)
+                    let metadata = MediaFrameMetadata(pts: pts, loadID: loadID, generation: PlaybackGeneration(), path: .first)
                     print("[FFmpegLib] decodeFirstFrame: got frame at packet \(i)")
                     #if DEBUG
-                    delegate?.playerDidOutputPixelBuffer(pb, at: .zero, source: .firstFrameDecode, loadID: loadID)
+                    delegate?.playerDidOutputPixelBuffer(pb, at: .zero, source: .firstFrameDecode, metadata: metadata)
                     #else
-                    delegate?.playerDidOutputPixelBuffer(pb, at: .zero, loadID: loadID)
+                    delegate?.playerDidOutputPixelBuffer(pb, at: .zero, metadata: metadata)
                     #endif
                     av_frame_unref(frame)
                     return
@@ -542,6 +654,7 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
         cancelScrubRefinement()
         invalidatePendingFirstFrameDecode()
         if playbackPosition != pausedPosition {
+            advanceSeekGeneration()
             pcmAudio?.seek(to: playbackPosition)
             currentTime = CMTimeMakeWithSeconds(playbackPosition, preferredTimescale: 600)
             delegate?.playerDidUpdateTime(currentTime, loadID: loadID)
@@ -587,6 +700,7 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
     func stop() {
         cancelScrubRefinement()
         invalidatePendingFirstFrameDecode(userSeek: true)
+        advanceSeekGeneration()
         // Stopping returns to the in point so the next play starts the section.
         let start = playbackBounds.start
         pausedTime = 0
@@ -627,6 +741,7 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
         guard !isTearingDown else { return }
         cancelScrubRefinement()
         invalidatePendingFirstFrameDecode(userSeek: true)
+        advanceSeekGeneration()
         ensurePreDecodeRunning()
         let target = clampedPlaybackSeconds(seconds)
         seekOffset = target
@@ -682,6 +797,7 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
             }
         }
 
+        advanceSeekGeneration()
         seekOffset = target
         decodeSkipPTS = seekOffset
         pausedTime = 0
@@ -730,6 +846,7 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
     private func seekWhilePlaying(to target: Double) -> Bool {
         playbackSeekLock.lock()
         invalidateDecodeSeekForPreview()
+        advanceSeekGeneration()
         seekOffset = target
         decodeSkipPTS = target
         pausedTime = 0
@@ -740,7 +857,7 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
         currentTime = CMTimeMakeWithSeconds(target, preferredTimescale: 600)
         delegate?.playerDidUpdateTime(currentTime, loadID: loadID)
 
-        lastSeekProducedFrame = outputCachedFrame(near: target, at: currentTime)
+        lastSeekProducedFrame = outputCachedFrame(near: target, at: currentTime, playingSeek: true)
 
         if isDecodeThreadActive {
             requestDecodeThreadSeek(to: target)
@@ -799,10 +916,13 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
 
                 if let pb = frameToPixelBuffer(frame) {
                     let time = currentTime
+                    let raw = frame.pointee.pts != Self.noPTS ? frame.pointee.pts : frame.pointee.best_effort_timestamp
+                    let pts = Self.correctedTimestamp(Double(raw) * av_q2d(videoTimeBase) - timelineStartSeconds)
+                    let metadata = sampleMetadata(pts, .seek)
                     #if DEBUG
-                    delegate?.playerDidOutputPixelBuffer(pb, at: time, source: .seekDecode, loadID: loadID)
+                    delegate?.playerDidOutputPixelBuffer(pb, at: time, source: .seekDecode, metadata: metadata)
                     #else
-                    delegate?.playerDidOutputPixelBuffer(pb, at: time, loadID: loadID)
+                    delegate?.playerDidOutputPixelBuffer(pb, at: time, metadata: metadata)
                     #endif
                     lastSeekProducedFrame = true
                     av_frame_unref(frame)
@@ -916,6 +1036,7 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
             invalidateDecodeSeekForPreview()
             frameQueue.flush()
         }
+        advanceSeekGeneration()
         seekOffset = target
         pcmAudio?.seek(to: target)
         playbackSeekLock.unlock()
@@ -951,6 +1072,7 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
                   let prepared = self.decodeScrubRefinement(url: url, target: target,
                                                         startSeconds: startSeconds, generation: generation) else { return }
             let frame = prepared.preview
+            let metadata = self.sampleMetadata(prepared.frames[0].pts, .scrub)
             guard self.storePreparedScrubPlayback(prepared, generation: generation) else {
                 Self.closeAuxiliaryDecodeContext(prepared.context)
                 return
@@ -961,9 +1083,9 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
                       abs(self.currentPlaybackTime() - target) <= Self.timestampTolerance else { return }
                 let time = CMTimeMakeWithSeconds(target, preferredTimescale: 600)
                 #if DEBUG
-                self.delegate?.playerDidOutputPixelBuffer(frame, at: time, source: .seekDecode, loadID: self.loadID)
+                self.delegate?.playerDidOutputPixelBuffer(frame, at: time, source: .seekDecode, metadata: metadata)
                 #else
-                self.delegate?.playerDidOutputPixelBuffer(frame, at: time, loadID: self.loadID)
+                self.delegate?.playerDidOutputPixelBuffer(frame, at: time, metadata: metadata)
                 #endif
             }
         }
@@ -1028,7 +1150,10 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
         // Consume its remaining output before sending another packet.
         decoderNeedsDrain = true
         libavLock.unlock()
-        for frame in prepared.frames { frameQueue.enqueue(frame) }
+        let generation = playbackGeneration
+        for frame in prepared.frames {
+            frameQueue.enqueue(frame.tagged(loadID: loadID, generation: generation, path: .scrub))
+        }
         if let previous { scrubRefinementQueue.async { Self.closeAuxiliaryDecodeContext(previous) } }
     }
 
@@ -1108,23 +1233,30 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
     }
 
     @discardableResult
-    private func outputCachedFrame(near target: Double, at time: CMTime) -> Bool {
+    private func outputCachedFrame(near target: Double, at time: CMTime, playingSeek: Bool = false) -> Bool {
+        func cacheMetadata(_ pts: Double, _ path: MediaFrameMetadata.Path) -> MediaFrameMetadata {
+            var metadata = sampleMetadata(pts, path)
+            if playingSeek { metadata.playingSeekTime = target }
+            return metadata
+        }
         bidirectionalCache.updatePosition(target)
 
-        if let pb = bidirectionalCache.pixelBuffer(nearPTS: target) {
+        if let (pb, pts) = bidirectionalCache.displaySample(nearPTS: target) {
+            let metadata = cacheMetadata(pts, .cache)
             #if DEBUG
-            delegate?.playerDidOutputPixelBuffer(pb, at: time, source: .bidirectionalCache, loadID: loadID)
+            delegate?.playerDidOutputPixelBuffer(pb, at: time, source: .bidirectionalCache, metadata: metadata)
             #else
-            delegate?.playerDidOutputPixelBuffer(pb, at: time, loadID: loadID)
+            delegate?.playerDidOutputPixelBuffer(pb, at: time, metadata: metadata)
             #endif
             return true
         }
 
         if let cached = recentFrameCache.frame(nearPTS: target) {
+            let metadata = cacheMetadata(cached.pts, .recent)
             #if DEBUG
-            delegate?.playerDidOutputPixelBuffer(cached.pixelBuffer, at: time, source: .recentCache, loadID: loadID)
+            delegate?.playerDidOutputPixelBuffer(cached.pixelBuffer, at: time, source: .recentCache, metadata: metadata)
             #else
-            delegate?.playerDidOutputPixelBuffer(cached.pixelBuffer, at: time, loadID: loadID)
+            delegate?.playerDidOutputPixelBuffer(cached.pixelBuffer, at: time, metadata: metadata)
             #endif
             return true
         }
@@ -1135,13 +1267,14 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
                 hit.pixelBuffer,
                 at: time,
                 source: .timelinePreviewCache(index: hit.index, count: hit.count),
-                loadID: loadID
+                metadata: cacheMetadata(hit.pts, .preview)
             )
             return true
         }
         #else
-        if let pb = timelinePreviewCache.pixelBuffer(nearPTS: target, tolerance: timelinePreviewLookupTolerance) {
-            delegate?.playerDidOutputPixelBuffer(pb, at: time, loadID: loadID)
+        if let (pb, pts) = timelinePreviewCache.displaySample(nearPTS: target, tolerance: timelinePreviewLookupTolerance) {
+            let metadata = cacheMetadata(pts, .preview)
+            delegate?.playerDidOutputPixelBuffer(pb, at: time, metadata: metadata)
             return true
         }
         #endif
@@ -1150,7 +1283,8 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
     }
 
     @discardableResult
-    private func primeFrameQueueFromCache(startingAt target: Double) -> Double? {
+    private func primeFrameQueueFromCache(startingAt target: Double, generation: PlaybackGeneration? = nil) -> Double? {
+        let identity = generation ?? playbackGeneration
         let frameDuration = 1.0 / max(1.0, fpsValue)
         let endPTS = target + frameDuration * Double(max(2, frameQueue.capacity))
         let maxPrimedFrames = max(2, frameQueue.capacity / 2)
@@ -1172,7 +1306,7 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
                 break
             }
 
-            guard frameQueue.enqueue(frame) else { break }
+            guard frameQueue.enqueue(frame.tagged(loadID: loadID, generation: identity, path: .cacheQueue)) else { break }
             previousPTS = frame.pts
             lastPrimedPTS = frame.pts
         }
@@ -1190,20 +1324,22 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
 
     @discardableResult
     private func outputBidirectionalPlaybackFallback(near target: Double, at time: CMTime) -> Bool {
-        guard let pb = bidirectionalCache.pixelBuffer(nearPTS: target, tolerance: playbackCacheLookupTolerance) else {
+        guard let (pb, pts) = bidirectionalCache.displaySample(nearPTS: target, tolerance: playbackCacheLookupTolerance) else {
             return false
         }
 
+        let metadata = sampleMetadata(pts, .fallback)
         #if DEBUG
-        delegate?.playerDidOutputPixelBuffer(pb, at: time, source: .bidirectionalCacheQueue, loadID: loadID)
+        delegate?.playerDidOutputPixelBuffer(pb, at: time, source: .bidirectionalCacheQueue, metadata: metadata)
         #else
-        delegate?.playerDidOutputPixelBuffer(pb, at: time, loadID: loadID)
+        delegate?.playerDidOutputPixelBuffer(pb, at: time, metadata: metadata)
         #endif
         bidirectionalCache.updatePosition(target)
         return true
     }
 
     func startScratch(initialDisplacementSeconds: Double = 0) {
+        stateLock.withLock { _isScratching = true }
         pcmAudio?.startScratch(initialDisplacementSeconds: initialDisplacementSeconds)
     }
 
@@ -1213,6 +1349,7 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
 
     func endScratch() {
         pcmAudio?.endScratch()
+        stateLock.withLock { _isScratching = false }
     }
 
     // MARK: - libav Open / Close
@@ -1926,7 +2063,10 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
 
     /// Called under playbackSeekLock before changing the seek clock or audio.
     private func invalidateDecodeSeekForPreview() {
+        presentationLock.lock()
+        defer { presentationLock.unlock() }
         stateLock.lock()
+        pendingEndStop = nil
         // An older queued or in-flight seek must not end this new preview.
         _decodeSeekGeneration &+= 1
         _pendingDecodeSeekTarget = nil
@@ -1944,12 +2084,12 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
         frameQueue.flush()
     }
 
-    private func takePendingDecodeSeek() -> (target: Double, generation: UInt64)? {
+    private func takePendingDecodeSeek() -> (target: Double, generation: UInt64, playback: PlaybackGeneration)? {
         stateLock.lock()
         defer { stateLock.unlock() }
         guard let target = _pendingDecodeSeekTarget else { return nil }
         _pendingDecodeSeekTarget = nil
-        return (target, _decodeSeekGeneration)
+        return (target, _decodeSeekGeneration, _playbackGeneration)
     }
 
     private var hasPendingDecodeSeek: Bool {
@@ -1977,6 +2117,7 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
         defer { decodeLifecycleLock.unlock() }
 
         guard !isTearingDown, stopDecodeThreadLocked() else { return }
+        let initialGeneration = playbackGeneration
         let stoppedSemaphore = DispatchSemaphore(value: 0)
         let thread = Thread { [weak self] in
             defer {
@@ -1996,9 +2137,9 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
             guard let self else { return }
             if !self.decodeShouldStop {
                 if self.isReversing {
-                    self.reverseDecodeLoop()
+                    self.reverseDecodeLoop(generation: initialGeneration)
                 } else {
-                    self.decodeLoop()
+                    self.decodeLoop(initialGeneration: initialGeneration)
                 }
             }
         }
@@ -2050,7 +2191,10 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
         return true
     }
 
-    private func decodeLoop() {
+    private func decodeLoop(initialGeneration: PlaybackGeneration) {
+        // In-flight frames retain their original generation until the decoder
+        // actually moves, even if a newer seek has already been requested.
+        var generation = initialGeneration
         var pkt: UnsafeMutablePointer<AVPacket>? = av_packet_alloc()
         var frm: UnsafeMutablePointer<AVFrame>? = av_frame_alloc()
         defer {
@@ -2066,10 +2210,11 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
             var passedRangeEndAt: Double?
             while !decodeShouldStop {
                 if let pendingSeek = takePendingDecodeSeek() {
+                    generation = pendingSeek.playback
                     frameQueue.flush()
                     decodeSkipPTS = pendingSeek.target
                     seekLibav(to: pendingSeek.target)
-                    let primedUntil = primeFrameQueueFromCache(startingAt: pendingSeek.target)
+                    let primedUntil = primeFrameQueueFromCache(startingAt: pendingSeek.target, generation: generation)
                     setDecodeSkipPTS(target: pendingSeek.target, primedUntil: primedUntil)
                     completeDecodeThreadSeek(generation: pendingSeek.generation)
                     continue
@@ -2146,10 +2291,11 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
 
                     if let pb = frameToPixelBuffer(frame) {
                         #if DEBUG
-                        let decoded = DecodedFrame(pixelBuffer: pb, pts: pts, source: .playbackQueue)
+                        let sample = DecodedFrame(pixelBuffer: pb, pts: pts, source: .playbackQueue)
                         #else
-                        let decoded = DecodedFrame(pixelBuffer: pb, pts: pts)
+                        let sample = DecodedFrame(pixelBuffer: pb, pts: pts)
                         #endif
+                        let decoded = sample.tagged(loadID: loadID, generation: generation, path: .queue)
                         while !decodeShouldStop && !frameQueue.enqueue(decoded) {
                             Thread.sleep(forTimeInterval: 0.002)
                         }
@@ -2163,7 +2309,7 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
             }
 
             // EOF reached — loop or stop
-            if !handleEOF(passedRangeEndAt: passedRangeEndAt) { break outer }
+            if !handleEOF(passedRangeEndAt: passedRangeEndAt, generation: &generation) { break outer }
             // Continue after a loop reset, a later out point, or to process a user seek.
         }
     }
@@ -2171,11 +2317,12 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
     /// Called from decodeLoop on EOF or at a playback range's out point
     /// (`passedRangeEndAt`). Sets up for seamless loop.
     /// Returns true if loop should continue, false to stop.
-    private func handleEOF(passedRangeEndAt: Double? = nil) -> Bool {
+    private func handleEOF(passedRangeEndAt: Double? = nil, generation: inout PlaybackGeneration) -> Bool {
         if hasPendingDecodeSeek { return true }
-        // Without looping, a file EOF ends decoding here and the display link
-        // stops at the end. An out point still waits in case it moves later.
-        guard isLooping || passedRangeEndAt != nil, !decodeShouldStop else { return false }
+        // Keep this worker available until main actually accepts the stop.
+        // Otherwise a seek or out-point edit while main is busy can target a
+        // decoder that has exited, leaving a playing deck with no producer.
+        guard !decodeShouldStop else { return false }
 
         // Keep the last video frame visible through its display duration and
         // any remaining audio. An empty frame queue alone does not mean EOF
@@ -2187,8 +2334,7 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
                bounds.earlyEnd.map({ passedRangeEndAt < $0 - Self.timestampTolerance }) ?? true {
                 return true  // The out point moved past the decoder; keep decoding.
             }
-            if hasReachedPlaybackEnd(bounds) { break }
-            if !isLooping && passedRangeEndAt == nil { return false }
+            if isLooping && hasReachedPlaybackEnd(bounds) { break }
             Thread.sleep(forTimeInterval: 0.005)
         }
 
@@ -2198,9 +2344,18 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
         // A seek can start during the tail wait or before acquiring this lock.
         // Previewing also covers the interval before its decode request is queued.
         if isSeekPreviewing || hasPendingDecodeSeek { return true }
-        guard isLooping else { return false }
+        presentationLock.lock()
+        defer { presentationLock.unlock() }
+        let bounds = playbackBounds
+        guard isLooping, hasReachedPlaybackEnd(bounds) else { return true }
+        guard !isTearingDown, !decodeShouldStop, state == .playing else { return false }
 
-        let start = playbackBounds.start
+        let start = bounds.start
+        generation = stateLock.withLock {
+            pendingEndStop = nil
+            _playbackGeneration.loop &+= 1
+            return _playbackGeneration
+        }
         // Frames decoded before the out point moved earlier must not block the loop.
         frameQueue.flush()
         seekOffset = start
@@ -2208,7 +2363,7 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
         startTime = CACurrentMediaTime()
 
         seekLibav(to: start)
-        let primedUntil = primeFrameQueueFromCache(startingAt: start)
+        let primedUntil = primeFrameQueueFromCache(startingAt: start, generation: generation)
         setDecodeSkipPTS(target: start, primedUntil: primedUntil)
 
         // Sync audio to video loop — PCMAudioEngine's internal looping is disabled
@@ -2712,8 +2867,8 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
             guard let self else { return }
             let driver = AppDisplayLinkDriver(
                 label: "com.bada.VJDeck.player-display-link"
-            ) { [weak self] in
-                self?.onDisplayLink()
+            ) { [weak self] target, _ in
+                self?.onDisplayLink(target: target, registration: generation)
             }
             guard self.installDisplayLink(driver, generation: generation) else {
                 driver.stop()
@@ -2729,6 +2884,7 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
 
     private func stopDisplayLink() {
         displayLinkLock.lock()
+        masterAudioClock.reset()
         displayLinkGeneration &+= 1
         displayLinkStartPending = false
         let driver = displayLink
@@ -2798,8 +2954,43 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
         }
     }
 
-    private func onDisplayLink() {
-        guard !isSeekPreviewing else { return }
+    /// One outstanding request covers all ticks while the main queue is busy.
+    /// A new seek, loop, state transition or teardown retires its serial.
+    private func requestEndStop() {
+        let serial = stateLock.withLock { () -> UInt64? in
+            guard pendingEndStop == nil, _state == .playing, !_isTearingDown,
+                  !_isSeekPreviewing, !_isReversing, !_isScratching, !_isLooping else { return nil }
+            endStopSerial &+= 1
+            pendingEndStop = endStopSerial
+            return endStopSerial
+        }
+        guard let serial else { return }
+        DispatchQueue.main.async { [weak self] in self?.stopIfPastOutPoint(serial) }
+    }
+
+    private func stopIfPastOutPoint(_ serial: UInt64) {
+        endActionLock.lock()
+        defer { endActionLock.unlock() }
+        let end = stateLock.withLock { () -> Double? in
+            guard pendingEndStop == serial else { return nil }
+            pendingEndStop = nil
+            guard _state == .playing, !_isTearingDown, !_isLooping,
+                  !_isSeekPreviewing, !_isReversing, !_isScratching else { return nil }
+            return _playbackBounds.end
+        }
+        guard let end, currentPlaybackTime() >= end else { return }
+        stop()
+    }
+
+    private func onDisplayLink(target: CFTimeInterval? = nil, registration: UInt64? = nil) {
+        if let registration, !displayLinkLock.withLock({ displayLinkGeneration == registration }) { return }
+        // A seek or loop may be changing both the time base and the queue.
+        // The next vsync will read the new pass; never wait here for libav.
+        guard presentationLock.try() else { return }
+        defer { presentationLock.unlock() }
+        guard stateLock.withLock({
+            !_isTearingDown && !_isSeekPreviewing && (target.map { $0 >= _startTime } ?? true)
+        }) else { return }
 
         if isReversing {
             // Reverse: use audio clock for timeline position, video frames for display
@@ -2823,25 +3014,27 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
             delegate?.playerDidUpdateTime(time, loadID: loadID)
 
             if let frame = reverseFrameQueue.dequeue() {
+                let metadata = frame.metadata ?? sampleMetadata(frame.pts, .reverse)
                 #if DEBUG
-                delegate?.playerDidOutputPixelBuffer(frame.pixelBuffer, at: time, source: frame.source, loadID: loadID)
+                delegate?.playerDidOutputPixelBuffer(frame.pixelBuffer, at: time, source: frame.source, metadata: metadata)
                 #else
-                delegate?.playerDidOutputPixelBuffer(frame.pixelBuffer, at: time, loadID: loadID)
+                delegate?.playerDidOutputPixelBuffer(frame.pixelBuffer, at: time, metadata: metadata)
                 #endif
             }
             return
         }
 
-        let playbackTime = currentPlaybackTime()
-
-        let time = CMTimeMakeWithSeconds(max(0, playbackTime), preferredTimescale: 600)
+        let actualTime = currentPlaybackTime()
+        let playbackTime = target.map { framePlaybackTime(at: $0) } ?? actualTime
+        let bounds = playbackBounds
+        let displayPosition = isLooping ? playbackTime : min(playbackTime, bounds.end ?? playbackTime)
+        let time = CMTimeMakeWithSeconds(max(0, displayPosition), preferredTimescale: 600)
         currentTime = time
         delegate?.playerDidUpdateTime(time, loadID: loadID)
 
-        // Forward playback
-        let bounds = playbackBounds
-        if let end = bounds.end, !isLooping && playbackTime >= end {
-            DispatchQueue.main.async { [weak self] in self?.stop() }
+        // The video clock leads the playback head. Never stop the audio early.
+        if let end = bounds.end, !isLooping && actualTime >= end {
+            requestEndStop()
             return
         }
         // Hold the last frame before the out point until the loop resets the clock.
@@ -2863,10 +3056,11 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
             }
 
             let pb = frame.pixelBuffer
+            let metadata = frame.metadata ?? sampleMetadata(frame.pts, .queue)
             #if DEBUG
-            delegate?.playerDidOutputPixelBuffer(pb, at: time, source: frame.source, loadID: loadID)
+            delegate?.playerDidOutputPixelBuffer(pb, at: time, source: frame.source, metadata: metadata)
             #else
-            delegate?.playerDidOutputPixelBuffer(pb, at: time, loadID: loadID)
+            delegate?.playerDidOutputPixelBuffer(pb, at: time, metadata: metadata)
             #endif
             recentFrameCache.add(frame)
             bidirectionalCache.updatePosition(playbackTime)
@@ -2884,29 +3078,99 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
 
     }
 
+    typealias QueuedFrameResult = (frame: DecodedFrame?, mediaTime: Double, loadID: Int, forwardPlayback: Bool,
+                                   seek: UInt64, loop: UInt64, playing: Bool)
+
+    /// Resolve a Master's output vsync on this deck's clock. The deck remains
+    /// the only queue consumer. Teardown releases pcmAudio after stopping the
+    /// display link, so protect the entire clock read with its lifecycle lock.
+    func queuedFrame(for target: CFTimeInterval) -> QueuedFrameResult {
+        func inactive() -> QueuedFrameResult {
+            // A playing seek can temporarily have no usable clock or queue.
+            // A paused transport must not keep waiting for its old seek time.
+            let (pass, forward) = stateLock.withLock {
+                (_playbackGeneration, _state == .playing && !_isTearingDown &&
+                    !_isReversing && !_isScratching && _currentRate > 0)
+            }
+            return (nil, -1, loadID, forward, pass.seek, pass.loop, false)
+        }
+        displayLinkLock.lock()
+        defer { displayLinkLock.unlock() }
+        // An EOF reset can seek libav and refill the queue while holding this
+        // lock. Do not stall a second deck or read a partially reset clock.
+        guard target.isFinite, target > 0, displayLink != nil,
+              playbackSeekLock.try() else { return inactive() }
+        defer { playbackSeekLock.unlock() }
+
+        let snapshot = stateLock.withLock { () -> (PlaybackGeneration, PlaybackBounds)? in
+            guard _state == .playing, !_isTearingDown, !_isSeekPreviewing,
+                  !_isReversing, !_isScratching, _currentRate > 0,
+                  target >= _startTime else { return nil }
+            return (_playbackGeneration, _playbackBounds)
+        }
+        guard let (pass, bounds) = snapshot else { return inactive() }
+        let time: Double
+        if let audio = pcmAudio {
+            let clock = audio.videoFrameClock(at: target)
+            guard let resolved = masterAudioClock.resolve(target: target, clock: clock, pass: pass) else {
+                return inactive()
+            }
+            time = resolved
+        } else {
+            // The silent video clock is already a function of target alone.
+            time = framePlaybackTime(at: target)
+        }
+        guard time.isFinite, time >= bounds.start - Self.timestampTolerance else { return inactive() }
+        // A silent clock can predict a time past the out point before EOF
+        // resets the decoder. Never wrap the old queue into a future pass.
+        let sample: DecodedFrame?
+        if let end = bounds.end, time >= end {
+            sample = nil
+        } else {
+            sample = frameQueue.peekUpTo(pts: time,
+                                         oldest: max(bounds.start - Self.decodePrerollTolerance,
+                                                     time - stalePlaybackFrameTolerance),
+                                         before: bounds.end, loadID: loadID, generation: pass)
+        }
+
+        // A pause, stop, scratch or range edit can race a non-consuming read.
+        let valid = stateLock.withLock {
+            _state == .playing && !_isTearingDown && !_isSeekPreviewing &&
+            !_isReversing && !_isScratching && _currentRate > 0 &&
+            _playbackGeneration == pass && _playbackBounds.start == bounds.start &&
+            _playbackBounds.end == bounds.end && target >= _startTime
+        }
+        guard valid else { return inactive() }
+        return (sample, time, loadID, true, pass.seek, pass.loop, true)
+    }
+
     #if VJDECK_TESTING
     /// Drive presentation at the real playback clock without a display device.
     func presentFrameForTesting() { onDisplayLink() }
     func playbackTimeForTesting() -> Double { currentPlaybackTime() }
     #endif
 
+    /// Only frame selection predicts the next presentation. Transport and EOF
+    /// checks continue to use the actual playback position.
+    private func framePlaybackTime(at target: CFTimeInterval) -> Double {
+        guard target.isFinite, target > 0 else { return currentPlaybackTime() }
+        if let audio = pcmAudio { return audio.videoFrameTime(at: target) }
+        return wallClockTime(at: target)
+    }
+
     private func currentPlaybackTime() -> Double {
         // Audio is ALWAYS the master clock
         if let audio = pcmAudio {
             return audio.currentTime
         }
-        // Fallback only when no audio loaded at all
-        stateLock.lock()
-        let offset = _seekOffset
-        let start = _startTime
-        let paused = _pausedTime
-        let rate = _currentRate
-        stateLock.unlock()
+        return wallClockTime(at: CACurrentMediaTime())
+    }
 
-        if state == .playing {
-            return offset + (CACurrentMediaTime() - start) * Double(rate)
-        } else {
-            return offset + paused
+    /// Silent decks need one consistent state/clock snapshot across a pause.
+    private func wallClockTime(at instant: CFTimeInterval) -> Double {
+        stateLock.withLock {
+            let elapsed = _state == .playing ? max(0, instant - _startTime) * Double(_currentRate) : _pausedTime
+            return _seekOffset + elapsed
         }
     }
 
@@ -3070,7 +3334,7 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
 
     /// Background thread loop for reverse playback.
     /// Decodes GOPs in reverse and enqueues frames for display link.
-    private func reverseDecodeLoop() {
+    private func reverseDecodeLoop(generation: PlaybackGeneration) {
         var currentTarget = reverseCurrentPTS
 
         var pkt: UnsafeMutablePointer<AVPacket>? = av_packet_alloc()
@@ -3138,10 +3402,11 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
 
                     if let pb = frameToPixelBuffer(frame) {
                         #if DEBUG
-                        gopFrames.append(DecodedFrame(pixelBuffer: pb, pts: pts, source: .reverseQueue))
+                        let sample = DecodedFrame(pixelBuffer: pb, pts: pts, source: .reverseQueue)
                         #else
-                        gopFrames.append(DecodedFrame(pixelBuffer: pb, pts: pts))
+                        let sample = DecodedFrame(pixelBuffer: pb, pts: pts)
                         #endif
+                        gopFrames.append(sample.tagged(loadID: loadID, generation: generation, path: .reverse))
                     }
                     av_frame_unref(frame)
                 }

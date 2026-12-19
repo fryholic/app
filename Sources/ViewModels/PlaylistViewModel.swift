@@ -668,10 +668,10 @@ final class PlaylistViewModel: ObservableObject {
 
     // MARK: - Deep Link
 
-    /// Handle `vjdeck://load?deck=1&file=/path/to/video.mp4`
+    /// Handle `vjdeck-intel-optimized181://load?deck=1&file=/path/to/video.mp4`
     /// Silently ignores if the deck is not active or the file doesn't exist.
     func handleDeepLink(_ url: URL) {
-        guard url.scheme == "vjdeck", url.host == "load" else { return }
+        guard url.scheme == "vjdeck-intel-optimized181", url.host == "load" else { return }
 
         let params = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
         guard let deckStr = params?.first(where: { $0.name == "deck" })?.value,

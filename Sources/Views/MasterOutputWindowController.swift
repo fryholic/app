@@ -11,7 +11,6 @@ final class MasterOutputWindowController: NSObject, NSWindowDelegate {
     let midiViewModel = MIDIViewModel(deck: 5)
     private var midiFeedbackCancellable: AnyCancellable?
     private var previewRenderer: MasterMixerRenderer?
-    private var fullscreenRenderer: MasterMixerRenderer?
     private var syphonService: SyphonOutputService?
 
     private static let stateKey = "masterOutputWindowState"
@@ -109,10 +108,7 @@ final class MasterOutputWindowController: NSObject, NSWindowDelegate {
     func goFullscreen(on screen: NSScreen) {
         exitFullscreen()
 
-        if fullscreenRenderer == nil {
-            fullscreenRenderer = MasterMixerRenderer()
-        }
-        guard let fullscreenRenderer = fullscreenRenderer, let syphonService = syphonService else { return }
+        guard let fullscreenRenderer = previewRenderer, let syphonService else { return }
 
         let fsWindow = NSWindow(
             contentRect: screen.frame,

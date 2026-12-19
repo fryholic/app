@@ -59,6 +59,17 @@ enum MasterBlendMode: Int32, CaseIterable, Identifiable {
 
 @MainActor
 final class MasterOutputViewModel: ObservableObject {
+    nonisolated(unsafe) private var firstDisplayTarget: Double?
+    private let displayOriginLock = NSLock()
+
+    nonisolated func displayOrigin(at target: Double) -> Double {
+        displayOriginLock.lock()
+        defer { displayOriginLock.unlock() }
+        if let firstDisplayTarget { return firstDisplayTarget }
+        firstDisplayTarget = target
+        return target
+    }
+
     struct RenderSnapshot {
         let crossfade: Float
         let transitionDirection: Float

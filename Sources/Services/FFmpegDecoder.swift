@@ -428,16 +428,4 @@ final class FFmpegDecoder {
             }
         }
     }
-
-    static func cleanupTempFiles() {
-        let tempDir = FileManager.default.temporaryDirectory
-        guard let files = try? FileManager.default.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil) else { return }
-        // Audio is now piped into memory. Remove disk artifacts left by older
-        // remux/audio extraction builds.
-        for file in files where file.lastPathComponent.contains("_remuxed.mp4")
-            || file.lastPathComponent.contains("_audio.m4a")
-            || file.lastPathComponent.contains("_audio.wav") {
-            try? FileManager.default.removeItem(at: file)
-        }
-    }
 }
