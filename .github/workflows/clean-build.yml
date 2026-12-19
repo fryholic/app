@@ -30,7 +30,11 @@ jobs:
       - name: Build Intel FFmpeg
         if: matrix.arch == 'x86_64'
         run: |
-          brew install meson ninja nasm pkgconf
+          brew install ninja nasm pkgconf
+          # Homebrew's Meson dependency conflicts with Python on the Intel runner.
+          python3 -m venv "$RUNNER_TEMP/meson"
+          source "$RUNNER_TEMP/meson/bin/activate"
+          python -m pip install meson==1.12.1
           ./scripts/build-ffmpeg.sh --arch x86_64
       - name: Bootstrap dependencies
         run: |
